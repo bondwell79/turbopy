@@ -5,11 +5,12 @@ cd /d "%~dp0"
 py -m PyInstaller --version >nul 2>&1
 if errorlevel 1 goto :missing_pyinstaller
 
-py -m PyInstaller --noconfirm --clean --windowed --onedir --name turbopy --add-data "plugins;plugins" turbopy.py
+set "DIST_DIR=%~dp0dist\build-%RANDOM%"
+py -m PyInstaller --noconfirm --clean --workpath "%TEMP%\turbopy-build-%RANDOM%" --distpath "%DIST_DIR%" --windowed --onedir --name turbopy --add-data "plugins;plugins" turbopy.py
 if errorlevel 1 goto :build_failed
 
 echo.
-echo Compilacion terminada: dist\turbopy\turbopy.exe
+echo Compilacion terminada: %DIST_DIR%\turbopy\turbopy.exe
 pause
 exit /b 0
 
