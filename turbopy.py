@@ -1857,6 +1857,7 @@ class TurboPyApp:
         self._last_search_term = ""
         self._plugin_items: list[tuple] = []
         self._running_processes: set = set()
+        self._project_windows: dict[tk.Toplevel, object] = {}
 
         self._configure_styles()
         self._build_layout()
@@ -2331,6 +2332,8 @@ class TurboPyApp:
         proj_menu = tk.Menu(menubar, tearoff=0)
         proj_menu.add_command(label="Abrir carpeta…",
                               command=self.open_folder_dialog)
+        proj_menu.add_command(label="Cerrar Proyecto",
+                              command=self.close_project)
         proj_menu.add_command(label="Re-analizar proyecto",
                               command=self.refresh_analysis)
         proj_menu.add_separator()
@@ -2488,6 +2491,38 @@ class TurboPyApp:
         self.log_status(f"Proyecto abierto: {path}")
         self._set_window_title()
 
+    def close_project(self):
+        for text in list(self.editor.pages.values()):
+            if not text._dirty:
+                continue
+            name = self.editor._tab_name(text) or "sin título"
+            answer = messagebox.askyesnocancel(
+                APP_NAME, f"¿Guardar cambios de {name}?",
+                parent=self.root)
+            if answer is None:
+                return
+            if answer and self.editor.save(text) is None:
+                return
+            if not answer:
+                text._dirty = False
+
+        self.editor.close_all()
+        for close_window in tuple(self._project_windows.values()):
+            close_window()
+        for process in tuple(self._running_processes):
+            if process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+            self._running_processes.discard(process)
+
+        self.project_path = None
+        self.refresh_analysis()
+        self._save_session_state()
+        self._set_window_title()
+        self.log_status("Proyecto cerrado")
+
     def _run_async(self, work, callback):
         """Ejecuta una tarea lenta fuera del hilo de la interfaz."""
         results = queue.Queue()
@@ -2597,6 +2632,7 @@ class TurboPyApp:
         ttk.Label(output, textvariable=status, anchor="w", padding=(8, 4)).pack(fill="x")
         self._center_popup(output)
         state = {"process": None, "events": queue.Queue()}
+        state["closed"] = False
 
         def append_output(content: str):
             text.configure(state="normal")
@@ -2619,7 +2655,10 @@ class TurboPyApp:
         def stop_program():
             process = state["process"]
             if process and process.poll() is None:
-                process.terminate()
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
                 status.set("Deteniendo el programa…")
 
         input_entry.bind("<Return>", send_input)
@@ -2627,10 +2666,15 @@ class TurboPyApp:
         stop_button.configure(command=stop_program)
 
         def close_output():
+            state["closed"] = True
             stop_program()
-            output.destroy()
+            self._running_processes.discard(state["process"])
+            self._project_windows.pop(output, None)
+            if output.winfo_exists():
+                output.destroy()
 
         output.protocol("WM_DELETE_WINDOW", close_output)
+        self._project_windows[output] = close_output
 
         def execute():
             runtime = PythonRuntime(self.python_executable, self.libraries_dir)
@@ -2638,6 +2682,15 @@ class TurboPyApp:
             return version, runtime.start_script(script, working_directory=project)
 
         def finished(result, error):
+            if state["closed"]:
+                if not error and result and result[1]:
+                    process = result[1]
+                    if process.poll() is None:
+                        try:
+                            process.terminate()
+                        except OSError:
+                            pass
+                return
             if not output.winfo_exists():
                 return
             if error:

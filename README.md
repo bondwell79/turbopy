@@ -111,6 +111,13 @@ Plugins de ejemplo incluidos:
   resumen del fichero actual.
 - `plugins/estadisticas.py`: estadísticas del proyecto (ficheros, funciones,
   librerías más usadas, funciones más complejas).
+- `plugins/llms.py`: sugerencias de código a petición con `Ctrl+Espacio`. En
+  «Plugins» se configura un endpoint compatible con OpenAI Chat Completions;
+  por defecto usa Ollama en `localhost`. El autocompletado automático es
+  opcional y, al activarlo, solicita una sugerencia tras 700 ms sin escribir.
+  Los ajustes, incluida la clave API, se guardan en `~/.turbopy/llms.json`.
+- `plugins/findwrongs.py`: comprueba la sintaxis mientras se escribe y marca
+  en rojo la línea con errores de sintaxis o compilación.
 
 ## Estructura
 
@@ -126,7 +133,9 @@ turbopy/
 │   └── python_runtime.py   # descarga/gestión del Python local
 └── plugins/
     ├── herramientas.py     # plugin de ejemplo
-    └── estadisticas.py     # plugin de ejemplo
+    ├── estadisticas.py     # plugin de ejemplo
+    ├── llms.py             # autocompletado a petición mediante un LLM
+    └── findwrongs.py       # diagnóstico de sintaxis en el editor
 ```
 
 ## Autor
