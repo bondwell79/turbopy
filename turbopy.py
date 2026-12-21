@@ -809,7 +809,7 @@ class AnalysisPanel(ttk.Frame):
             command=self._expand_all_branches)
         self._context_menu.add_separator()
         self._context_menu.add_command(
-            label="Cerrar", command=self._context_menu.unpost)
+            label="Cerrar submenú", command=self._context_menu.unpost)
         paned.add(tree_frame, weight=3)
 
         # -- detalle de la función --
