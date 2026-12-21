@@ -156,6 +156,16 @@ class PythonText(tk.Text):
         self.tag_configure("search-match", background="#ffd866",
                            foreground="#202124")
         self.tag_configure("code-jump", background="#fff0a8")
+        self._context_menu = tk.Menu(self, tearoff=0)
+        self._context_menu.add_command(
+            label="Copiar", command=lambda: self.event_generate("<<Copy>>"))
+        self._context_menu.add_command(
+            label="Cortar", command=lambda: self.event_generate("<<Cut>>"))
+        self._context_menu.add_command(
+            label="Pegar", command=lambda: self.event_generate("<<Paste>>"))
+        self._context_menu.add_separator()
+        self._context_menu.add_command(
+            label="Cerrar submenú", command=self._context_menu.unpost)
         named = self._fonts
         for name, (color, extra) in STYLE_COLORS.items():
             cfg = {"foreground": color}
@@ -181,6 +191,7 @@ class PythonText(tk.Text):
 
         self.bind("<KeyRelease>", self._on_key_release)
         self.bind("<ButtonRelease-1>", self._on_button_release)
+        self.bind("<Button-3>", self._on_context_menu)
         self.bind("<MouseWheel>", self._on_wheel)          # Windows
         self.bind("<Button-4>", self._on_wheel_linux)      # Linux
         self.bind("<Button-5>", self._on_wheel_linux)
@@ -347,6 +358,18 @@ class PythonText(tk.Text):
     def _on_button_release(self, event=None):
         self.app.update_cursor_position()
 
+    def _on_context_menu(self, event):
+        has_selection = bool(self.tag_ranges("sel"))
+        self._context_menu.entryconfigure(
+            0, state="normal" if has_selection else "disabled")
+        self._context_menu.entryconfigure(
+            1, state="normal" if has_selection else "disabled")
+        try:
+            self._context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._context_menu.grab_release()
+        return "break"
+
     def _on_wheel(self, event):
         if event.state & 0x0004:  # Ctrl => zoom
             self.app.zoom(-1 if event.delta < 0 else 1)
@@ -401,13 +424,37 @@ class NotebookEditor(ttk.Frame):
     def __init__(self, master, app):
         super().__init__(master)
         self.app = app
-        self.nb = ttk.Notebook(self)
+        style = ttk.Style(self)
+        style.layout("TurboPy.Hidden.TNotebook", style.layout("TNotebook"))
+        style.layout("TurboPy.Hidden.TNotebook.Tab", [])
+        tab_navigation = ttk.Frame(self)
+        tab_navigation.pack(side="top", fill="x")
+        self.tab_canvas = tk.Canvas(
+            tab_navigation, height=30, highlightthickness=0, borderwidth=0)
+        self.tab_canvas.pack(side="left", fill="x", expand=True)
+        self.tab_inner = ttk.Frame(self.tab_canvas)
+        self._tab_canvas_window = self.tab_canvas.create_window(
+            (0, 0), window=self.tab_inner, anchor="nw")
+        self.tab_inner.bind("<Configure>", self._update_tab_scrollregion)
+        self.tab_canvas.bind("<Configure>", self._on_tab_canvas_resize,
+                             add="+")
+        self.tab_canvas.bind("<MouseWheel>", self._on_tab_wheel, add="+")
+        self.tab_canvas.bind("<Button-4>", self._on_tab_wheel, add="+")
+        self.tab_canvas.bind("<Button-5>", self._on_tab_wheel, add="+")
+        ttk.Button(tab_navigation, text="›", width=3,
+                   command=lambda: self._scroll_tab_strip(1)).pack(
+                       side="right")
+        ttk.Button(tab_navigation, text="‹", width=3,
+                   command=lambda: self._scroll_tab_strip(-1)).pack(
+                       side="right")
+        ttk.Label(tab_navigation, text="Pestañas").pack(
+            side="right", padx=4)
+        self.nb = ttk.Notebook(self, style="TurboPy.Hidden.TNotebook")
         self.nb.pack(fill="both", expand=True)
         self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
-        self.nb.bind("<Button-1>", self._on_tab_click, add="+")
-        self.nb.bind("<Button-3>", self._on_tab_context_menu)
         self.pages: dict[str, PythonText] = {}   # ruta -> widget
         self.diagram_pages: dict[str, tuple[ttk.Frame, str]] = {}
+        self._tab_buttons: dict[str, ttk.Button] = {}
         self._context_tab: str | None = None
         self._tab_context_menu = tk.Menu(self, tearoff=0)
         self._tab_context_menu.add_command(
@@ -420,6 +467,83 @@ class NotebookEditor(ttk.Frame):
         self.current_path: str | None = None
         self._last_index: int | None = None      # índice de la última pestaña
         self._welcome = self._build_welcome()
+
+    def _add_tab_button(self, tab_id: str):
+        if tab_id in self._tab_buttons:
+            return
+        button = ttk.Button(
+            self.tab_inner, text=self.nb.tab(tab_id, "text"),
+            style="TNotebook.Tab", command=lambda: self.nb.select(tab_id))
+        button._tab_id = tab_id
+        button.bind("<Button-1>", self._on_tab_button_click, add="+")
+        button.bind("<Button-3>", self._on_tab_context_menu)
+        button.bind("<MouseWheel>", self._on_tab_wheel, add="+")
+        button.bind("<Button-4>", self._on_tab_wheel, add="+")
+        button.bind("<Button-5>", self._on_tab_wheel, add="+")
+        button.pack(side="left")
+        self._tab_buttons[tab_id] = button
+        self._update_tab_scrollregion()
+
+    def _remove_tab_button(self, tab_id: str):
+        button = self._tab_buttons.pop(tab_id, None)
+        if button is not None:
+            button.destroy()
+        self._update_tab_scrollregion()
+
+    def _update_tab_scrollregion(self, event=None):
+        bounds = self.tab_canvas.bbox("all") or (0, 0, 0, 0)
+        self.tab_canvas.configure(scrollregion=bounds)
+
+    def _on_tab_canvas_resize(self, event=None):
+        selected = self.nb.select()
+        if selected:
+            self.after_idle(lambda: self._scroll_tab_into_view(selected))
+
+    def _scroll_tab_strip(self, direction: int):
+        self.tab_canvas.xview_scroll(direction, "pages")
+
+    def _on_tab_wheel(self, event):
+        if getattr(event, "num", None) == 4 or getattr(event, "delta", 0) > 0:
+            direction = -1
+        else:
+            direction = 1
+        self._scroll_tab_strip(direction)
+        return "break"
+
+    def _scroll_tab_into_view(self, tab_id: str):
+        button = self._tab_buttons.get(tab_id)
+        if button is None:
+            return
+        self.update_idletasks()
+        self._update_tab_scrollregion()
+        left = button.winfo_x()
+        right = left + button.winfo_width()
+        view_left = self.tab_canvas.canvasx(0)
+        view_right = view_left + self.tab_canvas.winfo_width()
+        content_width = self.tab_inner.winfo_width()
+        if left < view_left:
+            self.tab_canvas.xview_moveto(left / max(content_width, 1))
+        elif right > view_right:
+            self.tab_canvas.xview_moveto(
+                max(0, right - self.tab_canvas.winfo_width())
+                / max(content_width, 1))
+
+    def _on_tab_button_click(self, event):
+        tab_id = event.widget._tab_id
+        if (event.x >= event.widget.winfo_width() - 20
+                and (self._text_for_tab(tab_id) is not None
+                     or tab_id in self.diagram_pages)):
+            self.close_tab(tab_id)
+        else:
+            self.nb.select(tab_id)
+        return "break"
+
+    def _update_tab_selection(self):
+        selected = self.nb.select()
+        for tab_id, button in self._tab_buttons.items():
+            button.state(["selected"] if tab_id == selected else ["!selected"])
+        if selected:
+            self._scroll_tab_into_view(selected)
 
     # -- estado de pestañas ----------------------------------------------------
     def _sync_selection(self):
@@ -473,6 +597,7 @@ class NotebookEditor(ttk.Frame):
         for h in hints:
             ttk.Label(frame, text=h, foreground="#666").pack(pady=1)
         self.nb.add(frame, text="Bienvenida")
+        self._add_tab_button(str(frame))
         return frame
 
     def _remove_welcome(self):
@@ -481,6 +606,7 @@ class NotebookEditor(ttk.Frame):
                 self.nb.forget(self._welcome)
             except tk.TclError:
                 pass
+            self._remove_tab_button(str(self._welcome))
             self._welcome.destroy()
 
     # -- API ------------------------------------------------------------------
@@ -513,6 +639,7 @@ class NotebookEditor(ttk.Frame):
         self.pages[path] = text
         name = os.path.basename(path)
         self.nb.add(page, text=name)
+        self._add_tab_button(str(page))
         self._remove_welcome()
         if focus:
             self.nb.select(page)
@@ -544,6 +671,7 @@ class NotebookEditor(ttk.Frame):
         page.columnconfigure(0, weight=1)
         short_title = self._short_tab_name(title, limit=18)
         self.nb.add(page, text=f"Conexiones: {short_title}  x")
+        self._add_tab_button(str(page))
         self.diagram_pages[str(page)] = (page, title)
         self.nb.select(page)
         return canvas
@@ -558,6 +686,7 @@ class NotebookEditor(ttk.Frame):
             suffix += 1
         self.pages[key] = text
         self.nb.add(page, text="Sin título")
+        self._add_tab_button(str(page))
         self._remove_welcome()
         self.nb.select(page)
         self._sync_selection()
@@ -602,6 +731,7 @@ class NotebookEditor(ttk.Frame):
         if diagram:
             page, _ = diagram
             self.nb.forget(page)
+            self._remove_tab_button(tab_id)
             page.destroy()
             self._after_tab_closed()
             return
@@ -625,11 +755,13 @@ class NotebookEditor(ttk.Frame):
             if text is widget:
                 del self.pages[path]
         self.nb.forget(page)
+        self._remove_tab_button(str(page))
         page.destroy()
         self._after_tab_closed()
 
     def _after_tab_closed(self):
         self._last_index = None
+        self._update_tab_selection()
         self._sync_selection()
         if (not self.pages and not self.diagram_pages
                 and not self._welcome.winfo_exists()):
@@ -641,44 +773,10 @@ class NotebookEditor(ttk.Frame):
         return next((text for text in self.pages.values()
                      if str(text.master) == tab_id), None)
 
-    def _tab_at(self, x: int, y: int) -> int | None:
-        try:
-            if not self.nb.identify(x, y):
-                return None
-            return int(self.nb.index(f"@{x},{y}"))
-        except (tk.TclError, ValueError):
-            return None
-
-    def _tab_bounds(self, x: int, y: int):
-        index = self._tab_at(x, y)
-        if index is None:
-            return None
-        left, right = x, x
-        while left > 0 and self._tab_at(left - 1, y) == index:
-            left -= 1
-        while (right + 1 < self.nb.winfo_width()
-               and self._tab_at(right + 1, y) == index):
-            right += 1
-        return index, left, right
-
-    def _on_tab_click(self, event):
-        bounds = self._tab_bounds(event.x, event.y)
-        if bounds is None:
-            return
-        index, _, right = bounds
-        tab_id = self.nb.tabs()[index]
-        if (event.x >= right - 21
-                and (self._text_for_tab(tab_id) is not None
-                     or tab_id in self.diagram_pages)):
-            self.close_tab(tab_id)
-            return "break"
-
     def _on_tab_context_menu(self, event):
-        bounds = self._tab_bounds(event.x, event.y)
-        if bounds is None:
+        tab_id = getattr(event.widget, "_tab_id", None)
+        if tab_id is None:
             return "break"
-        index, _, _ = bounds
-        tab_id = self.nb.tabs()[index]
         self._context_tab = tab_id
         self.nb.select(tab_id)
         closable = (self._text_for_tab(tab_id) is not None
@@ -776,6 +874,7 @@ class NotebookEditor(ttk.Frame):
                 del self.pages[old]
             self.pages[new_path] = text
         self.nb.tab(text.master, text=f"{os.path.basename(new_path)}  x")
+        self._update_tab_button(str(text.master))
         if self.current() is text:
             self.current_path = new_path
         self.app._set_window_title()
@@ -783,9 +882,15 @@ class NotebookEditor(ttk.Frame):
         text._schedule_line_numbers()
 
     def _tab_changed(self, event=None):
+        self._update_tab_selection()
         text = self.current()
         self.current_path = self._path_of(text) if text else None
         self.app.on_tab_changed()
+
+    def _update_tab_button(self, tab_id: str):
+        button = self._tab_buttons.get(tab_id)
+        if button is not None:
+            button.configure(text=self.nb.tab(tab_id, "text"))
 
     @staticmethod
     def _short_tab_name(name: str, limit: int = 24) -> str:
@@ -804,15 +909,17 @@ class NotebookEditor(ttk.Frame):
             base = self._short_tab_name(
                 "Sin título" if path.startswith("<sin título")
                 else os.path.basename(path))
-            marker = " ●" if text._dirty else ""
+            marker = "●" if text._dirty else " "
             try:
-                self.nb.tab(text.master, text=f"{base}{marker}  x")
+                self.nb.tab(text.master, text=f"{base} {marker} x")
+                self._update_tab_button(str(text.master))
             except tk.TclError:
                 continue
         for page, title in self.diagram_pages.values():
             try:
                 short_title = self._short_tab_name(title, limit=18)
                 self.nb.tab(page, text=f"Conexiones: {short_title}  x")
+                self._update_tab_button(str(page))
             except tk.TclError:
                 continue
 
@@ -885,6 +992,7 @@ class AnalysisPanel(ttk.Frame):
         if not root or not os.path.isdir(root):
             self.tree.delete(*self.tree.get_children())
             self._show_placeholder("Abre una carpeta de proyecto para analizarla.")
+            self.event_generate("<<TurboPyProjectAnalysisRebuilt>>", when="tail")
             return
         self.project_analysis = analyzer.analyze_project(root)
         self._nodes.clear()
@@ -930,6 +1038,7 @@ class AnalysisPanel(ttk.Frame):
         self._show_placeholder(
             f"{len(pa.files)} ficheros · {pa.total_functions} funciones · "
             f"{pa.total_classes} clases · selecciona un elemento para ver el detalle.")
+        self.event_generate("<<TurboPyProjectAnalysisRebuilt>>", when="tail")
 
     def _add_function_node(self, parent, relpath, fn: analyzer.FunctionInfo):
         icon = "ƒ" if fn.kind == "función" else "Ⓜ"
@@ -1935,7 +2044,12 @@ class TurboPyApp:
         self._configure_styles()
         self._build_layout()
         self.editor = NotebookEditor(self.main_area, self)
-        self.editor.grid(row=0, column=0, sticky="nsew")
+        self.main_area.add(self.editor, weight=5)
+        self.main_area.add(self.analysis_panel, weight=2)
+        self._main_split_initialized = False
+        self._main_split_pending = False
+        self.main_area.bind("<Configure>", self._initialize_main_split,
+                            add="+")
         self._apply_theme()
 
         self.plugin_manager = PluginManager(app=self, plugin_dirs=self._plugin_dirs())
@@ -2233,6 +2347,7 @@ class TurboPyApp:
             editor.apply_theme(palette)
         if hasattr(self, "analysis_panel"):
             self.analysis_panel.apply_detail_theme(palette)
+        self.root.event_generate("<<TurboPyThemeChanged>>", when="tail")
 
     def _plugin_dirs(self) -> list[str]:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -2436,15 +2551,12 @@ class TurboPyApp:
         menubar.add_cascade(label="Ayuda", menu=help_menu)
         self.root.configure(menu=menubar)
 
-        # área principal con panel lateral
-        self.main_area = ttk.Frame(self.root)
+        # Área principal redimensionable; el panel derecho conserva su proporción
+        # respecto al editor aunque aumente el número de pestañas.
+        self.main_area = ttk.PanedWindow(self.root, orient="horizontal")
         self.main_area.pack(fill="both", expand=True)
-        self.main_area.rowconfigure(0, weight=1)
-        self.main_area.columnconfigure(0, weight=5)
-        self.main_area.columnconfigure(1, weight=2)
 
         self.analysis_panel = AnalysisPanel(self.main_area, self)
-        self.analysis_panel.grid(row=0, column=1, sticky="nsew", padx=(2, 0))
 
         # barra de estado
         status = ttk.Frame(self.root)
@@ -2456,6 +2568,20 @@ class TurboPyApp:
         ttk.Label(status, textvariable=self.position_var,
                   style="Status.TLabel").pack(side="right")
         self._bind_shortcuts()
+
+    def _initialize_main_split(self, event=None):
+        if self._main_split_initialized or self._main_split_pending:
+            return
+        self._main_split_pending = True
+        self.root.after_idle(self._set_initial_main_split)
+
+    def _set_initial_main_split(self):
+        self._main_split_pending = False
+        width = self.main_area.winfo_width()
+        if width <= 1:
+            return
+        self.main_area.sashpos(0, int(width * 5 / 7))
+        self._main_split_initialized = True
 
     def _center_window(self):
         self.root.update_idletasks()
