@@ -1826,16 +1826,12 @@ class TurboPyApp:
             self.open_project(saved_project)
         self._restore_open_files()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
-        self._window_maximized = (
-            self.settings["window_maximized"]
-            or self.settings["window_state"] == "zoomed")
-        self._window_restore_after = None
-        root.bind("<Configure>", self._track_window_state, add="+")
         root.bind_all("<Control-equal>", lambda e: self.zoom(1))
         root.bind_all("<Control-minus>", lambda e: self.zoom(-1))
         root.bind_all("<Control-0>", lambda e: self.zoom(0))
         if not self._restore_window_geometry():
             self._center_window()
+        root.state("zoomed" if self.settings["window_maximized"] else "normal")
 
     def _set_app_icon(self):
         icon_path = os.path.join(APP_DIR, "turbopy_icon.xbm")
@@ -1878,8 +1874,8 @@ class TurboPyApp:
             "plugin_dir": os.path.join(
                 os.path.expanduser("~"), f".{APP_NAME}", "plugins"),
             "window_geometry": "",
-            "window_state": "normal",
-            "window_maximized": False,
+            "window_maximized": True,
+            "window_state_saved": False,
             "project_path": "",
             "open_files": [],
             "active_file": "",
@@ -1916,11 +1912,12 @@ class TurboPyApp:
             settings[key] = os.path.abspath(os.path.expanduser(settings[key]))
         if not isinstance(settings["window_geometry"], str):
             settings["window_geometry"] = ""
-        if (not isinstance(settings["window_state"], str)
-                or settings["window_state"] not in ("normal", "zoomed")):
-            settings["window_state"] = "normal"
         if not isinstance(settings["window_maximized"], bool):
-            settings["window_maximized"] = settings["window_state"] == "zoomed"
+            settings["window_maximized"] = True
+        if not isinstance(settings["window_state_saved"], bool):
+            settings["window_state_saved"] = False
+        if not settings["window_state_saved"]:
+            settings["window_maximized"] = True
         for key in ("project_path", "active_file"):
             value = settings[key]
             settings[key] = (os.path.abspath(os.path.expanduser(value))
@@ -2171,69 +2168,16 @@ class TurboPyApp:
         y = max(0, min(y, screen_height - height))
         try:
             self.root.geometry(f"{width}x{height}+{x}+{y}")
-            if (self.settings["window_maximized"]
-                    or self.settings["window_state"] == "zoomed"):
-                self.root.state("zoomed")
-                self._window_maximized = True
         except tk.TclError:
             return False
         return True
 
-    def _window_is_maximized(self):
-        if sys.platform == "win32":
-            try:
-                import ctypes
-
-                frame = self.root.tk.call("wm", "frame", self.root._w)
-                hwnd = ctypes.c_void_p(int(str(frame), 0))
-                return bool(ctypes.windll.user32.IsZoomed(hwnd))
-            except (AttributeError, OSError, TypeError, ValueError, tk.TclError):
-                pass
-        return self.root.state() == "zoomed"
-
-    def _track_window_state(self, event):
-        if event.widget is not self.root:
-            return
-        if self.root.state() in {"iconic", "withdrawn"}:
-            return
-        maximized = self._window_is_maximized()
-        if maximized:
-            if self._window_restore_after is not None:
-                self.root.after_cancel(self._window_restore_after)
-                self._window_restore_after = None
-            if self._window_maximized:
-                return
-            self._window_maximized = True
-            self._save_window_maximized(True)
-        elif self._window_maximized and self._window_restore_after is None:
-            self._window_restore_after = self.root.after(
-                300, self._commit_window_restore)
-
-    def _commit_window_restore(self):
-        self._window_restore_after = None
-        try:
-            if (self.root.state() in {"iconic", "withdrawn"}
-                    or self._window_is_maximized()):
-                return
-        except tk.TclError:
-            return
-        if not self._window_maximized:
-            return
-        self._window_maximized = False
-        self._save_window_maximized(False)
-
-    def _save_window_maximized(self, maximized):
-        self.settings.update({
-            "window_state": "zoomed" if maximized else "normal",
-            "window_maximized": maximized,
-        })
-        self._save_settings()
-
     def _save_session_state(self):
         try:
             geometry = self.root.geometry()
+            maximized = self.root.state() == "zoomed"
         except tk.TclError:
-            geometry = ""
+            geometry, maximized = "", True
 
         open_files = []
         cursor_positions = {}
@@ -2248,6 +2192,8 @@ class TurboPyApp:
         active = self.editor.current()
         self.settings.update({
             "window_geometry": geometry,
+            "window_maximized": maximized,
+            "window_state_saved": True,
             "project_path": self.project_path or "",
             "open_files": open_files,
             "active_file": self.editor._path_of(active) if active else "",
