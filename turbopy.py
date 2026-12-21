@@ -43,6 +43,8 @@ APP_NAME = "turbopy"
 APP_VERSION = "1.0.1"
 AUTHOR = "Rubén Pastor"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PROGRAM_DIR = (os.path.dirname(os.path.abspath(sys.executable))
+               if getattr(sys, "frozen", False) else APP_DIR)
 PYTHON_DIR = os.path.join(APP_DIR, "python")
 LIBRARIES_DIR = os.path.join(APP_DIR, "librerias")
 
@@ -435,9 +437,6 @@ class NotebookEditor(ttk.Frame):
     def __init__(self, master, app):
         super().__init__(master)
         self.app = app
-        style = ttk.Style(self)
-        style.layout("TurboPy.Hidden.TNotebook", style.layout("TNotebook"))
-        style.layout("TurboPy.Hidden.TNotebook.Tab", [])
         tab_navigation = ttk.Frame(self)
         tab_navigation.pack(side="top", fill="x")
         self.tab_canvas = tk.Canvas(
@@ -2172,7 +2171,8 @@ class TurboPyApp:
         self._set_app_icon()
 
         self.project_path = None
-        self.settings_path = os.path.join(
+        self.settings_path = os.path.join(PROGRAM_DIR, "settings.json")
+        self.legacy_settings_path = os.path.join(
             os.path.expanduser("~"), f".{APP_NAME}", "settings.json")
         self.settings = self._load_settings()
         self.ui_font_family = self.settings["ui_font_family"]
@@ -2266,8 +2266,10 @@ class TurboPyApp:
             "active_file": "",
             "cursor_positions": {},
         }
+        settings_source = (self.settings_path if os.path.isfile(self.settings_path)
+                           else self.legacy_settings_path)
         try:
-            with open(self.settings_path, "r", encoding="utf-8") as fh:
+            with open(settings_source, "r", encoding="utf-8") as fh:
                 stored = json.load(fh)
             for key in settings:
                 if key in stored:
@@ -2378,6 +2380,10 @@ class TurboPyApp:
             style.theme_use(theme)
         except tk.TclError:
             pass
+        # Reapply these per-theme layouts so native tabs stay hidden when the
+        # user switches themes; the editor renders its own tab buttons.
+        style.layout("TurboPy.Hidden.TNotebook", style.layout("TNotebook"))
+        style.layout("TurboPy.Hidden.TNotebook.Tab", [])
         palette = self._palette()
         style.configure(".", font=(self.ui_font_family, self.ui_font_size),
                         background=palette["bg"], foreground=palette["fg"])

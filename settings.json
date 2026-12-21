@@ -1,0 +1,20 @@
+{
+  "ui_font_family": "Segoe UI",
+  "ui_font_size": 10,
+  "editor_font_family": "Consolas",
+  "editor_font_size": 10,
+  "color_mode": "actual",
+  "python_dir": "C:\\Users\\bondw\\OneDrive\\Documentos\\turbopy\\python",
+  "libraries_dir": "C:\\Users\\bondw\\OneDrive\\Documentos\\turbopy\\librerias",
+  "plugin_dir": "C:\\Users\\bondw\\OneDrive\\Documentos\\turbopy\\plugins_usuario",
+  "disabled_plugins": [
+    "llms"
+  ],
+  "window_geometry": "1920x989+-8+-8",
+  "window_maximized": true,
+  "window_state_saved": true,
+  "project_path": "",
+  "open_files": [],
+  "active_file": "",
+  "cursor_positions": {}
+}
