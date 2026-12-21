@@ -77,6 +77,7 @@ class PythonRuntime:
                     "AssociateFiles=0",
                 ],
                 capture_output=True, text=True, timeout=600, check=False,
+                creationflags=subprocess.CREATE_NO_WINDOW,
             )
             if result.returncode not in (0, 3010) or not os.path.isfile(self.executable):
                 detail = (result.stderr or result.stdout).strip()
@@ -111,6 +112,7 @@ class PythonRuntime:
             env=self._environment(), stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", timeout=timeout, check=False,
+            creationflags=(subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0),
         )
 
     def _python_version(self) -> str:
