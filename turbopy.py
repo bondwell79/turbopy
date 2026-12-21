@@ -677,17 +677,17 @@ class AnalysisPanel(ttk.Frame):
         item = self.tree.focus()
         if not item or item not in self._nodes:
             return
-        kind, data = self._nodes[item]
+        kind, *data = self._nodes[item]
         if kind == "function":
-            self._show_function(data)
+            self._show_function(data[0])
         elif kind == "class":
-            self._show_class(data[1], data[2])
+            self._show_class(data[0], data[1])
         elif kind == "library":
-            self._show_library(data)
+            self._show_library(data[0])
         elif kind == "block":
-            self._show_block(data[1], data[2])
+            self._show_block(data[0], data[1])
         elif kind == "file":
-            self.app.open_file(os.path.join(self.app.project_path, data))
+            self.app.open_file(os.path.join(self.app.project_path, data[0]))
 
     def _show_function(self, fn: analyzer.FunctionInfo):
         lines = []
@@ -1039,7 +1039,9 @@ class TurboPyApp:
     def _configure_styles(self):
         style = ttk.Style()
         try:
-            style.theme_use("clam")
+            theme = ("vista" if sys.platform == "win32"
+                     and "vista" in style.theme_names() else "clam")
+            style.theme_use(theme)
         except tk.TclError:
             pass
         style.configure("TNotebook.Tab", padding=(10, 4))
