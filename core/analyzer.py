@@ -1,0 +1,436 @@
+# -*- coding: utf-8 -*-
+"""
+turbopy.core.analyzer
+=====================
+
+Analizador estático de código Python basado en el módulo `ast`.
+
+Proporciona:
+  * analyze_file(path)        -> FileAnalysis   (imports, clases, funciones, bloques)
+  * analyze_project(root)     -> ProjectAnalysis (árbol de ficheros + librerías)
+  * describe_function(fi)     -> texto en español que resume qué hace la función
+  * tree_text(pa)             -> representación textual del árbol (para modo CLI)
+
+No depende de ninguna librería gráfica, por lo que puede usarse de forma
+independiente (CLI, plugins, pruebas).
+"""
+from __future__ import annotations
+
+import ast
+import os
+import sys
+from dataclasses import dataclass, field
+from typing import Dict, List, Optional, Set
+
+# Extensiones que se consideran código fuente Python
+PY_SUFFIXES = (".py", ".pyw", ".pyi")
+
+# Directorios que nunca se indexan al recorrer un proyecto
+IGNORED_DIRS = {
+    ".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache",
+    ".tox", ".nox", "node_modules", ".venv", "venv", "env", "site-packages",
+    ".idea", ".vscode", "dist", "build", ".eggs",
+}
+
+try:
+    _STDLIB_MODULES = set(sys.stdlib_module_names)
+except AttributeError:  # Python < 3.10
+    _STDLIB_MODULES = set()
+
+# ---------------------------------------------------------------------------
+# Modelos de datos
+# ---------------------------------------------------------------------------
+
+
+@dataclass
+class FunctionInfo:
+    """Información estática sobre una función, método o bloque."""
+    name: str
+    kind: str                    # "función" | "método" | "bloque"
+    filename: str                # ruta relativa al proyecto
+    lineno: int = 0
+    end_lineno: int = 0
+    args: List[str] = field(default_factory=list)
+    docstring: str = ""
+    returns: bool = False
+    complexity: int = 0          # nº aproximado de decisiones/bucles
+    statements: int = 0          # nº de sentencias del cuerpo
+    calls: List[str] = field(default_factory=list)      # llamadas externas
+    categories: List[str] = field(default_factory=list) # categorías detectadas
+    parent: Optional[str] = None  # clase contenedora (para métodos)
+    is_async: bool = False
+
+    @property
+    def qualified_name(self) -> str:
+        if self.parent:
+            return f"{self.parent}.{self.name}"
+        return self.name
+
+    @property
+    def signature(self) -> str:
+        prefix = "async def " if self.is_async else "def "
+        if self.kind == "bloque":
+            return f"if {self.name}:"
+        if self.kind == "función" or self.kind == "método":
+            return prefix + self.name + "(" + ", ".join(self.args) + ")"
+        return self.name
+
+
+@dataclass
+class ClassInfo:
+    name: str
+    filename: str
+    lineno: int = 0
+    end_lineno: int = 0
+    docstring: str = ""
+    bases: List[str] = field(default_factory=list)
+
+
+@dataclass
+class FileAnalysis:
+    path: str                    # ruta absoluta
+    relpath: str                 # ruta relativa al proyecto
+    imports: Set[str] = field(default_factory=set)
+    classes: List[ClassInfo] = field(default_factory=list)
+    functions: List[FunctionInfo] = field(default_factory=list)
+    error: Optional[str] = None
+
+    @property
+    def blocks(self) -> List[FunctionInfo]:
+        return [f for f in self.functions if f.kind == "bloque"]
+
+    @property
+    def definitions(self) -> List[FunctionInfo]:
+        return [f for f in self.functions if f.kind != "bloque"]
+
+
+@dataclass
+class ProjectAnalysis:
+    root: str
+    files: List[FileAnalysis] = field(default_factory=list)
+    libraries: Dict[str, int] = field(default_factory=dict)   # módulo -> nº de usos
+    library_files: Dict[str, List[str]] = field(default_factory=dict)
+    errors: List[str] = field(default_factory=list)
+
+    @property
+    def total_functions(self) -> int:
+        return sum(len(f.definitions) for f in self.files)
+
+    @property
+    def total_classes(self) -> int:
+        return sum(len(f.classes) for f in self.files)
+
+
+# ---------------------------------------------------------------------------
+# Detección semántica sencilla
+# ---------------------------------------------------------------------------
+
+# Llamadas (o módulos) típicos que revelan la categoría de un bloque de código
+_CATEGORY_HINTS = {
+    "print": ("print", "entrada/salida por consola"),
+    "input": ("input", "entrada de datos por teclado"),
+    "open": ("open", "lectura/escritura de ficheros"),
+    "requests": ("requests", "peticiones HTTP de red"),
+    "urllib": ("urllib", "peticiones HTTP de red"),
+    "http": ("http", "peticiones HTTP de red"),
+    "socket": ("socket", "comunicación por sockets"),
+    "sqlite3": ("sqlite3", "acceso a base de datos SQLite"),
+    "subprocess": ("subprocess", "lanza procesos del sistema"),
+    "os": ("os", "interacción con el sistema operativo"),
+    "sys": ("sys", "interacción con el intérprete"),
+    "threading": ("threading", "programación concurrente (hilos)"),
+    "multiprocessing": ("multiprocessing", "programación concurrente (procesos)"),
+    "asyncio": ("asyncio", "programación asíncrona"),
+    "json": ("json", "serialización JSON"),
+    "csv": ("csv", "manejo de ficheros CSV"),
+    "re": ("re", "expresiones regulares"),
+    "math": ("math", "cálculos matemáticos"),
+    "numpy": ("numpy", "cálculo numérico"),
+    "pandas": ("pandas", "análisis de datos"),
+    "tkinter": ("tkinter", "interfaz gráfica"),
+    "flask": ("flask", "servidor web"),
+    "django": ("django", "aplicación web"),
+    "logging": ("logging", "registro de eventos"),
+}
+
+
+def _call_root(node: ast.AST) -> str:
+    """Devuelve el nombre raíz de una llamada: 'os.path.join' -> 'os'."""
+    if isinstance(node, ast.Name):
+        return node.id
+    if isinstance(node, ast.Attribute):
+        return _call_root(node.value)
+    if isinstance(node, ast.Call):
+        return _call_root(node.func)
+    return ""
+
+
+def _dotted_name(node: ast.AST) -> str:
+    """Convierte un nodo de nombre/atributo en su forma textual."""
+    parts = []
+    while isinstance(node, ast.Attribute):
+        parts.append(node.attr)
+        node = node.value
+    if isinstance(node, ast.Name):
+        parts.append(node.id)
+    return ".".join(reversed(parts))
+
+
+def _arg_string(a: ast.arg) -> str:
+    suffix = ""
+    if a.annotation is not None:
+        try:
+            suffix = ": " + ast.unparse(a.annotation)
+        except Exception:
+            suffix = ""
+    return a.arg + suffix
+
+
+def _complexity(fn: ast.AST) -> int:
+    """Heurística: decisiones + bucles + operadores booleanos + comprensiones."""
+    n = 0
+    for node in ast.walk(fn):
+        if isinstance(node, (ast.If, ast.IfExp, ast.For, ast.AsyncFor, ast.While,
+                             ast.comprehension, ast.Try, ast.ExceptHandler,
+                             ast.With, ast.AsyncWith)):
+            n += 1
+        elif isinstance(node, ast.BoolOp):
+            n += max(0, len(node.values) - 1)
+    return n
+
+
+def _statement_count(fn: ast.AST) -> int:
+    return sum(1 for node in ast.walk(fn) if isinstance(node, ast.stmt))
+
+
+def _is_main_guard(fn: ast.AST) -> bool:
+    """Detecta `if __name__ == "__main__":`."""
+    if not isinstance(fn, ast.If):
+        return False
+    t = fn.test
+    if isinstance(t, ast.Compare) and len(t.ops) == 1 and isinstance(t.ops[0], ast.Eq):
+        left = t.left
+        if (isinstance(left, ast.Name) and left.id == "__name__"
+                and len(t.comparators) == 1
+                and isinstance(t.comparators[0], ast.Constant)
+                and t.comparators[0].value == "__main__"):
+            return True
+    return False
+
+
+def describe_function(fi: FunctionInfo) -> str:
+    """Genera en español una descripción breve de lo que hace una función."""
+    partes: List[str] = []
+
+    if fi.kind == "bloque":
+        return ('Punto de entrada del módulo: se ejecuta este bloque cuando el '
+                'fichero se lanza como script principal.')
+
+    # Base de la descripción
+    if fi.docstring:
+        base = fi.docstring.strip().splitlines()[0].strip()
+    elif fi.statements == 0 or fi.name == "...":
+        base = "Declaración sin implementación (stub o interfaz)"
+    elif "print" in fi.calls:
+        base = "Muestra información por la consola"
+    else:
+        base = f"Bloque de código de {fi.statements} sentencia(s)"
+
+    if fi.args:
+        partes.append("recibe: " + ", ".join(fi.args))
+    if fi.categories:
+        partes.append("trabaja con " + ", ".join(sorted(set(fi.categories))))
+    if fi.returns:
+        partes.append("devuelve un valor")
+    if fi.complexity > 2:
+        partes.append(f"lógica con ~{fi.complexity} decisiones/bucles")
+
+    desc = base
+    if partes:
+        desc += " — " + "; ".join(partes)
+    if fi.calls:
+        mostrados = [c for c in dict.fromkeys(fi.calls) if c not in ("print", "len", "range", "str", "int", "float", "list", "dict", "set", "sum", "min", "max", "sorted", "enumerate", "zip", "isinstance", "round", "abs")][:5]
+        if mostrados:
+            desc += " | llamadas: " + ", ".join(mostrados)
+    return desc
+
+
+def _build_function_info(node, filename: str, kind: str,
+                         imports: Set[str],
+                         parent: Optional[str] = None) -> FunctionInfo:
+    fi = FunctionInfo(
+        name=node.name,
+        kind=kind,
+        filename=filename,
+        lineno=getattr(node, "lineno", 0),
+        end_lineno=getattr(node, "end_lineno", node.lineno),
+        parent=parent,
+        is_async=isinstance(node, (ast.AsyncFunctionDef,)),
+    )
+    a = node.args
+    fi.args = ([_arg_string(x) for x in getattr(a, "posonlyargs", [])]
+               + [_arg_string(x) for x in a.args]
+               + ([ "*" + a.vararg.arg ] if a.vararg else [])
+               + [_arg_string(x) for x in a.kwonlyargs]
+               + (["**" + a.kwarg.arg] if a.kwarg else []))
+
+    doc = ast.get_docstring(node)
+    if doc:
+        fi.docstring = doc.strip()
+
+    # Recorrer el cuerpo
+    calls: List[str] = []
+    cats: Set[str] = set()
+    returns = False
+    for sub in ast.walk(node):
+        if isinstance(sub, ast.Call):
+            root = _call_root(sub.func)
+            dotted = _dotted_name(sub.func)
+            if root:
+                calls.append(dotted or root)
+                # categorías por módulo importado
+                if root in imports or root in ("os", "sys", "open", "print", "input"):
+                    hint = _CATEGORY_HINTS.get(root)
+                    if hint and hint[0] == root:
+                        cats.add(hint[1])
+                elif root in _CATEGORY_HINTS:
+                    cats.add(_CATEGORY_HINTS[root][1])
+        elif isinstance(sub, ast.Return) and sub.value is not None:
+            returns = True
+    # deduplicar conservando orden
+    fi.calls = list(dict.fromkeys(calls))
+    fi.categories = sorted(cats)
+    fi.returns = returns
+    fi.complexity = _complexity(node)
+    fi.statements = _statement_count(node)
+    return fi
+
+
+# ---------------------------------------------------------------------------
+# API pública
+# ---------------------------------------------------------------------------
+
+
+def analyze_file(path: str) -> FileAnalysis:
+    """Analiza un único fichero Python."""
+    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+        source = fh.read()
+    try:
+        tree = ast.parse(source, filename=path)
+    except SyntaxError as exc:
+        return FileAnalysis(path=path, relpath=os.path.basename(path),
+                            error=f"Sintaxis errónea: {exc}")
+
+    relpath = os.path.basename(path)
+    imports: Set[str] = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Import):
+            for alias in node.names:
+                imports.add(alias.name.split(".")[0])
+        elif isinstance(node, ast.ImportFrom):
+            if node.module and node.level == 0:
+                imports.add(node.module.split(".")[0])
+
+    fa = FileAnalysis(path=path, relpath=relpath, imports=imports)
+
+    def walk_body(body, parent_class: Optional[str]):
+        for node in body:
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                fa.functions.append(_build_function_info(
+                    node, relpath, "método" if parent_class else "función",
+                    imports, parent_class))
+            elif isinstance(node, ast.ClassDef):
+                bases = []
+                for b in node.bases:
+                    try:
+                        bases.append(ast.unparse(b))
+                    except Exception:
+                        bases.append("?")
+                fa.classes.append(ClassInfo(
+                    name=node.name, filename=relpath,
+                    lineno=node.lineno,
+                    end_lineno=getattr(node, "end_lineno", node.lineno),
+                    docstring=(ast.get_docstring(node) or "").strip(),
+                    bases=bases))
+                walk_body(node.body, node.name)
+            elif isinstance(node, ast.If) and _is_main_guard(node):
+                fi = FunctionInfo(name='__name__ == "__main__"', kind="bloque",
+                                  filename=relpath, lineno=node.lineno,
+                                  end_lineno=getattr(node, "end_lineno",
+                                                      node.lineno))
+                fi.docstring = "Punto de entrada ejecutado al lanzar como script."
+                fi.statements = _statement_count(node)
+                fi.complexity = _complexity(node)
+                fa.functions.append(fi)
+            elif isinstance(node, (ast.For, ast.While, ast.With, ast.AsyncFor,
+                                   ast.Try, ast.If)):
+                # bloques de código anidados sin nombre propio
+                walk_body(getattr(node, "body", []), parent_class)
+            elif isinstance(node, (ast.For, ast.While, ast.AsyncFor)):
+                walk_body(getattr(node, "body", []), parent_class)
+
+    walk_body(tree.body, None)
+    return fa
+
+
+def iter_project_files(root: str):
+    """Recorre la carpeta del proyecto ignorando directorios irrelevantes."""
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = sorted(d for d in dirnames if d not in IGNORED_DIRS)
+        for name in sorted(filenames):
+            yield os.path.join(dirpath, name)
+
+
+def analyze_project(root: str) -> ProjectAnalysis:
+    """Analiza todos los ficheros Python de la carpeta `root`."""
+    pa = ProjectAnalysis(root=os.path.abspath(root))
+    for path in iter_project_files(root):
+        if path.lower().endswith(PY_SUFFIXES):
+            rel = os.path.relpath(path, pa.root)
+            fa = analyze_file(path)
+            fa.relpath = rel
+            if fa.error:
+                pa.errors.append(f"{rel}: {fa.error}")
+            pa.files.append(fa)
+            for imp in fa.imports:
+                pa.libraries[imp] = pa.libraries.get(imp, 0) + 1
+                pa.library_files.setdefault(imp, []).append(rel)
+    return pa
+
+
+def standard_library_usage(name: str) -> bool:
+    return name in _STDLIB_MODULES
+
+
+def tree_text(pa: ProjectAnalysis) -> str:
+    """Representación textual del árbol (útil en modo CLI / informes)."""
+    lines: List[str] = [f"Proyecto: {pa.root}"]
+    lines.append(f"Ficheros Python: {len(pa.files)} | Funciones/métodos: "
+                 f"{pa.total_functions} | Clases: {pa.total_classes}")
+    lines.append("")
+    for fa in sorted(pa.files, key=lambda f: f.relpath):
+        lines.append(f"[F] {fa.relpath}")
+        if fa.error:
+            lines.append(f"    [ERROR] {fa.error}")
+        for cls in fa.classes:
+            bases = f"({', '.join(cls.bases)})" if cls.bases else ""
+            lines.append(f"    class {cls.name}{bases}  (línea {cls.lineno})")
+            if cls.docstring:
+                lines.append(f"        \"\"\"{cls.docstring.splitlines()[0]}\"\"\"")
+        for fn in fa.definitions:
+            lines.append(f"    def {fn.qualified_name}{fn.signature[len('def ' + fn.name):] if fn.kind != 'bloque' else ''}  "
+                         f"(líneas {fn.lineno}-{fn.end_lineno})")
+            lines.append(f"        {describe_function(fn)}")
+        for blk in fa.blocks:
+            lines.append(f"    if {blk.name}:  (línea {blk.lineno})")
+    lines.append("")
+    lines.append("Librerías importadas:")
+    for name, count in sorted(pa.libraries.items(),
+                              key=lambda kv: (-kv[1], kv[0])):
+        tipo = "estándar" if standard_library_usage(name) else "externa/propia"
+        lines.append(f"    {name}  x{count}  ({tipo})")
+    if pa.errors:
+        lines.append("")
+        lines.append("Errores de análisis:")
+        lines.extend(f"    {e}" for e in pa.errors)
+    return "\n".join(lines)

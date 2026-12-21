@@ -1,0 +1,1566 @@
+# -*- coding: utf-8 -*-
+"""
+turbopy — editor de desarrollo para Python
+==========================================
+
+Aplicación principal: GUI construida sobre tkinter.
+
+Ejecución::
+
+    python turbopy.py [carpeta]        # abre la GUI (opcionalmente con proyecto)
+    python turbopy.py --analyze DIR [-o informe.txt]   # modo CLI del analizador
+
+Características del editor (estilo VSCode):
+  * Pestañas de ficheros con marca de modificados.
+  * Números de línea, resaltado de sintaxis Python, indentación automática.
+  * Buscar, buscar/reemplazar, buscar en todo el proyecto, ir a línea.
+  * Atajos de teclado (Ctrl+N/S/O/F/H/G/W/B…), zoom con Ctrl+rueda.
+  * Barra de estado con posición del cursor y mensajes.
+  * Explorador de proyecto + panel de análisis (árbol de ficheros, clases,
+    funciones y descripción de lo que hace cada función).
+  * Sistema de plugins en Python (carpeta `plugins/`).
+"""
+from __future__ import annotations
+
+import ast
+import json
+import os
+import re
+import sys
+import tkinter as tk
+from tkinter import filedialog, messagebox, ttk
+
+sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+
+from core import analyzer
+from core.plugin_manager import PluginManager, PluginInfo, TurboPyAPI
+
+APP_NAME = "turbopy"
+APP_VERSION = "1.0.0"
+
+# ---------------------------------------------------------------------------
+# Resaltado de sintaxis (implementación sencilla, sin dependencias externas)
+# ---------------------------------------------------------------------------
+
+KEYWORDS = {
+    "and", "as", "assert", "async", "await", "break", "class", "continue",
+    "def", "del", "elif", "else", "except", "False", "finally", "for",
+    "from", "global", "if", "import", "in", "is", "lambda", "None",
+    "nonlocal", "not", "or", "pass", "raise", "return", "True", "try",
+    "while", "with", "yield", "match", "case",
+}
+BUILTINS = {
+    "abs", "all", "any", "bool", "breakpoint", "bytearray", "bytes", "callable",
+    "chr", "classmethod", "compile", "complex", "delattr", "dict", "dir",
+    "enumerate", "eval", "exec", "filter", "float", "format", "frozenset",
+    "getattr", "globals", "hasattr", "hash", "help", "hex", "id", "input",
+    "int", "isinstance", "issubclass", "iter", "len", "list", "locals", "map",
+    "max", "min", "next", "object", "oct", "open", "ord", "pow", "print",
+    "property", "range", "repr", "reversed", "round", "set", "setattr",
+    "slice", "sorted", "staticmethod", "str", "sum", "super", "tuple", "type",
+    "vars", "zip",
+}
+
+TOKEN_RE = re.compile(
+    r"""
+    (?P<comment>\#.*)
+    | (?P<triple>""" + '"' * 3 + r'|' + "'" * 3 + r""")
+    | (?P<string>(?:[bBrRuUfF]{0,2})'(?:\\.|[^'\\])*'|(?:[bBrRuUfF]{0,2})"(?:\\.|[^"\\])*")
+    | (?P<decorator>@[A-Za-z_][A-Za-z0-9_.]*)
+    | (?P<defname>(?<=def\s)[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<classname>(?<=class\s)[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<name>[A-Za-z_][A-Za-z0-9_]*)
+    | (?P<number>\b\d[\d_]*\.?[\d_]*(?:[eE][+-]?\d+)?[jJ]?\b)
+    | (?P<operator>[-+*/%@&|^~<>!=]=?|//=?|\*\*=?|->|:=)
+    """,
+    re.VERBOSE,
+)
+
+STYLE_COLORS = {
+    "keyword": ("#0000FF", {}),
+    "builtin": ("#007088", {}),
+    "comment": ("#3F7F5F", {"font": "italic"}),
+    "string": ("#267F99", {}),
+    "decorator": ("#795E26", {}),
+    "defname": ("#791818", {"font": "bold"}),
+    "classname": ("#267F9F", {"font": "bold"}),
+    "number": ("#098658", {}),
+    "operator": ("#68717A", {}),
+}
+
+
+def tokenize_python(source: str):
+    """Yields (kind, text) para el resaltado. `kind=None` => texto normal."""
+    pos = 0
+    n = len(source)
+    while pos < n:
+        m = TOKEN_RE.match(source, pos)
+        if not m:
+            yield None, source[pos]
+            pos += 1
+            continue
+        kind = m.lastgroup
+        text = m.group()
+        if kind == "name":
+            if text in KEYWORDS:
+                kind = "keyword"
+            elif text in BUILTINS:
+                kind = "builtin"
+            else:
+                kind = None
+        elif kind == "triple":
+            kind = "string"
+        yield kind, text
+        pos = m.end()
+
+
+class PythonText(tk.Text):
+    """Widget de texto con números de línea y resaltado de sintaxis."""
+
+    def __init__(self, master, app, **kw):
+        super().__init__(master, undo=True, wrap="none",
+                         font=("Consolas", 11), tabs=("4c",), **kw)
+        self.app = app
+        # Fuentes compartidas (permiten cambiar el tamaño con el zoom).
+        import tkinter.font as tkfont
+        self._fonts = {
+            key: tkfont.Font(family="Consolas", size=11, weight=weight,
+                             slant=slant)
+            for key, (weight, slant) in {
+                "normal": ("normal", "roman"),
+                "bold": ("bold", "roman"),
+                "italic": ("normal", "italic"),
+                "bolditalic": ("bold", "italic"),
+            }.items()
+        }
+        self.configure(font=self._fonts["normal"])
+        self._line_numbers = tk.Text(master, width=4, padx=6, pady=3,
+                                     background="#f3f3f3", foreground="#8a8a8a",
+                                     font=self._fonts["normal"], takefocus=0,
+                                     border=0, state="disabled",
+                                     highlightthickness=0)
+        self._updating = False
+
+        self.tag_configure("sel", background="#add6ff")
+        named = self._fonts
+        for name, (color, extra) in STYLE_COLORS.items():
+            cfg = {"foreground": color}
+            font_key = extra.get("font")
+            if font_key:
+                cfg["font"] = named.get(font_key, named["normal"])
+            self.tag_configure(name, **cfg)
+
+        vsb = ttk.Scrollbar(master, orient="vertical", command=self.yview)
+        hsb = ttk.Scrollbar(master, orient="horizontal", command=self.xview)
+        self._y_scrollbar_cmd = vsb.set
+        self.configure(yscrollcommand=self._on_yscroll,
+                       xscrollcommand=hsb.set)
+        self._vsb = vsb
+
+        self._line_numbers.configure(yscrollcommand=None)
+        self._line_numbers.grid(in_=master, row=0, column=0, sticky="ns")
+        self.grid(in_=master, row=0, column=1, sticky="nsew")
+        vsb.grid(in_=master, row=0, column=2, sticky="ns")
+        hsb.grid(in_=master, row=1, column=1, sticky="ew")
+        master.rowconfigure(0, weight=1)
+        master.columnconfigure(1, weight=1)
+
+        self.bind("<KeyRelease>", self._on_key_release)
+        self.bind("<ButtonRelease-1>", self._on_button_release)
+        self.bind("<MouseWheel>", self._on_wheel)          # Windows
+        self.bind("<Button-4>", self._on_wheel_linux)      # Linux
+        self.bind("<Button-5>", self._on_wheel_linux)
+        self.bind("<<Modified>>", self._on_modified)
+        self._modified = False
+
+    def set_font_size(self, size: int):
+        """Cambia el tamaño de fuente del editor y sus números de línea."""
+        for font in self._fonts.values():
+            font.configure(size=size)
+        self._refresh_line_numbers()
+
+    # -- números de línea ---------------------------------------------------
+    @staticmethod
+    def _parse_frac(value):
+        """Convierte el valor de posición en float.
+
+        Tk puede pasar un float, un string suelto ("0.5") o incluso la
+        pareja completa "primero último" ("0.5 0.6"); en este último caso
+        se toma el primer valor.
+        """
+        if value is None:
+            return 0.0
+        text = str(value).split()[0] if str(value).split() else "0"
+        try:
+            return float(text)
+        except (TypeError, ValueError):
+            return 0.0
+
+    def _refresh_line_numbers(self):
+        """Redibuja los números de línea visibles.
+
+        La fracción «última línea visible» viene de Tk como pareja
+        «first last»; se usa el último valor para abarcar todas las líneas
+        visibles (el widget de números tiene su propio scroll).
+        """
+        first_f = self._parse_frac(self.yview()[0])
+        last_f = self._parse_frac(self.yview()[-1])
+        content = self.get("1.0", "end-1c")
+        total = content.count("\n") + 1
+        first_i = max(1, int(first_f * total) + 1)
+        last_i = min(int(last_f * total) + 1, total)
+        lines = []
+        for i in range(first_i, last_i + 1):
+            marker = " ●" if self.edit_modified() and i == self._current_line() else ""
+            lines.append(f"{i:>4}{marker}")
+        self._line_numbers.configure(state="normal")
+        self._line_numbers.delete("1.0", "end")
+        self._line_numbers.insert("1.0", "\n".join(lines))
+        self._line_numbers.configure(state="disabled")
+        self._line_numbers.yview_moveto(first_f)
+
+    def _schedule_line_numbers(self):
+        """Garantiza que los números de línea se dibujen aunque el widget
+        todavía no estuviera mapeado (el Text sin mapear no renderiza)."""
+        self.after_idle(self._refresh_line_numbers)
+        self.after(80, self._refresh_line_numbers)
+
+    def _current_line(self) -> int:
+        try:
+            return int(self.index("insert").split(".")[0])
+        except (tk.TclError, ValueError):
+            return -1
+
+    def _on_yscroll(self, first, last):
+        self._schedule_line_numbers()
+        # sincronizar la posición vertical de la barra de números
+        frac = self._parse_frac(first)
+        self._line_numbers.yview_moveto(frac)
+
+    def _on_vscroll(self, *args):
+        """Callback de la scrollbar vertical: redibuja números y delega."""
+        self._refresh_line_numbers()
+        return self._y_scrollbar_cmd(*args)
+
+    def set_yscrollcommand(self, cmd):
+        """Permite a la aplicación interceptar el scroll (teclado, ratón…)."""
+        self._y_scrollbar_cmd = cmd
+
+    def _on_key_release(self, event=None):
+        if event and event.keysym in ("Return", "BackSpace", "Tab"):
+            self._auto_indent()
+
+    def _auto_indent(self):
+        """Mantiene la indentación al pulsar Intro."""
+        if self.edit_modified():
+            line = self.get("insert linestart", "insert")
+            indent = re.match(r"[ \t]*", line).group()
+            # indentación extra para def/class/if...:
+            if line.rstrip().endswith(":"):
+                indent += "    "
+            if self.index("insert") != self.index("insert linestart + %dc" % len(indent)):
+                self.delete("insert")
+            self.insert("insert", indent)
+            return "break"
+
+    def _on_modified(self, event=None):
+        if not self.edit_modified():
+            return
+        self.edit_modified(False)
+        self.app.editor_modified_changed()
+
+    def _on_button_release(self, event=None):
+        self.app.update_cursor_position()
+
+    def _on_wheel(self, event):
+        if event.state & 0x0004:  # Ctrl => zoom
+            self.app.zoom(-1 if event.delta < 0 else 1)
+            return "break"
+        return
+
+    def _on_wheel_linux(self, event):
+        if event.state & 0x0004:
+            self.app.zoom(-1 if event.num == 4 else 1)
+            return "break"
+
+    # -- resaltado ------------------------------------------------------------
+    def highlight_async(self):
+        self.after_idle(self.highlight)
+
+    def highlight(self):
+        if self._updating:
+            return
+        self._updating = True
+        try:
+            content = self.get("1.0", "end-1c")
+            self.tag_remove("keyword", "1.0", "end")
+            self.tag_remove("builtin", "1.0", "end")
+            self.tag_remove("comment", "1.0", "end")
+            self.tag_remove("string", "1.0", "end")
+            self.tag_remove("decorator", "1.0", "end")
+            self.tag_remove("defname", "1.0", "end")
+            self.tag_remove("classname", "1.0", "end")
+            self.tag_remove("number", "1.0", "end")
+            self._highlight_source(content)
+        finally:
+            self._updating = False
+
+    def _highlight_source(self, content):
+        pos = 0
+        for kind, text in tokenize_python(content):
+            end = pos + len(text)
+            if kind in STYLE_COLORS:
+                self.tag_add(kind, f"1.0+{pos}c", f"1.0+{end}c")
+            pos = end
+
+
+# ---------------------------------------------------------------------------
+# Editor de pestañas
+# ---------------------------------------------------------------------------
+
+
+class NotebookEditor(ttk.Frame):
+    """Gestiona las pestañas de ficheros abiertos."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.nb = ttk.Notebook(self)
+        self.nb.pack(fill="both", expand=True)
+        self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
+        self.pages: dict[str, PythonText] = {}   # ruta -> widget
+        self.current_path: str | None = None
+        self._last_index: int | None = None      # índice de la última pestaña
+        self._welcome = self._build_welcome()
+
+    # -- estado de pestañas ----------------------------------------------------
+    def _sync_selection(self):
+        """Mantiene coherente `self.current_path` con la pestaña activa.
+
+        Se apoya en el índice de la pestaña (`nb.index("current")`) porque el
+        nombre devuelto por `nb.tab()` es un dict y varía entre versiones de
+        Tk, y el evento <<NotebookTabChanged>> se genera DESPUÉS de que el
+        usuario ya haya pulsado otra pestaña.
+        """
+        try:
+            idx = self.nb.index("current")
+        except (tk.TclError, AttributeError):
+            return
+        if idx is None or idx == self._last_index:
+            return
+        self._last_index = idx
+        text = self.current()
+        self.current_path = self._path_of(text) if text else None
+
+    # -- pestaña de bienvenida ------------------------------------------------
+    def _build_welcome(self):
+        frame = ttk.Frame(self.nb)
+        lbl = ttk.Label(frame, text="turbopy — editor Python",
+                        font=("Segoe UI", 18, "bold"), foreground="#333")
+        lbl.pack(pady=(40, 6))
+        hints = [
+            "Abre una carpeta:  Archivo ▸ Abrir carpeta…",
+            "Nuevo fichero:  Ctrl+N     Guardar:  Ctrl+S",
+            "Buscar:  Ctrl+F     Reemplazar:  Ctrl+H",
+            "Ir a línea:  Ctrl+G     Buscar en proyecto:  Ctrl+Shift+F",
+            "Analizar proyecto:  panel «Análisis» (barra lateral derecha)",
+            "Plugins:  menú «Plugins» — colócalos en la carpeta plugins/",
+        ]
+        for h in hints:
+            ttk.Label(frame, text=h, foreground="#666").pack(pady=1)
+        self.nb.add(frame, text="Bienvenida")
+        return frame
+
+    # -- API ------------------------------------------------------------------
+    def open_file(self, path: str, focus: bool = True) -> PythonText:
+        path = os.path.abspath(path)
+        if path in self.pages:
+            if focus:
+                self.nb.select(self.pages[path].master)
+            return self.pages[path]
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                content = fh.read()
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"No se pudo abrir:\n{exc}")
+            raise
+        # Cada fichero vive en su propio frame-página dentro del Notebook:
+        # grid() sólo funciona correctamente sobre un frame normal, no sobre
+        # el ttk.Notebook directamente (provoca descuadres y scroll inicial).
+        page = ttk.Frame(self.nb)
+        text = PythonText(page, self.app)
+        text.insert("1.0", content)
+        text.edit_modified(False)
+        self.pages[path] = text
+        name = os.path.basename(path)
+        self.nb.add(page, text=name)
+        if self._welcome.winfo_exists():
+            try:
+                self.nb.forget(self._welcome)
+            except tk.TclError:
+                pass
+            self._welcome.destroy()
+        if focus:
+            self.nb.select(page)
+        self._sync_selection()
+        self.current_path = path
+        text.highlight()
+        # evitar desplazamiento horizontal inicial fantasma
+        text.xview_moveto(0.0)
+        self._set_modified_marker()
+        return text
+
+    def new_file(self) -> PythonText:
+        page = ttk.Frame(self.nb)
+        text = PythonText(page, self.app)
+        self.pages["<sin título>"] = text
+        self.nb.add(page, text="Sin título")
+        self.nb.select(page)
+        self._sync_selection()
+        text.xview_moveto(0.0)
+        return text
+
+    def current(self) -> PythonText | None:
+        """Devuelve el editor de la pestaña activa comparando índices."""
+        try:
+            selected = self.nb.index("current")
+        except (tk.TclError, AttributeError):
+            return None
+        if selected is None:
+            return None
+        for text in self.pages.values():
+            try:
+                if self.nb.index(text.master) == selected:
+                    return text
+            except tk.TclError:
+                continue
+        return None
+
+    def _tab_name(self, widget: PythonText) -> str:
+        """Nombre de la pestaña asociada a un editor (robusto entre versiones)."""
+        try:
+            return self.nb.tab(widget.master, "text") or ""
+        except tk.TclError:
+            return ""
+
+    def close_current(self):
+        widget = self.current()
+        if widget is None:
+            return
+        name = self._tab_name(widget)
+        if widget.edit_modified():
+            answer = messagebox.askyesnocancel(
+                APP_NAME, f"¿Guardar cambios de {name}?")
+            if answer is None:
+                return
+            if answer:
+                self.app.save_file(widget)
+        page = widget.master
+        for path, text in list(self.pages.items()):
+            if text is widget:
+                del self.pages[path]
+        self.nb.forget(page)
+        page.destroy()
+        self._sync_selection()
+        if not self.pages:
+            self._welcome = self._build_welcome()
+        self._set_modified_marker()
+
+    def close_all(self):
+        for text in list(self.pages.values()):
+            self.close_current()
+
+    def save(self, text: PythonText | None = None, save_as: bool = False):
+        """Guarda un fichero y devuelve el widget editor asociado (o None).
+
+        Devuelve None si el usuario cancela el diálogo de «Guardar como».
+        Tras guardar, `_replace_path` puede recrear el widget de pestaña, así
+        que siempre se devuelve el widget vigente.
+        """
+        if text is None:
+            text = self.current()
+        if text is None:
+            return None
+        path = self._path_of(text)
+        if not path or save_as:
+            path = filedialog.asksaveasfilename(
+                defaultextension=".py",
+                filetypes=[("Python", "*.py"), ("Todos", "*.*")],
+                initialfile="sin_titulo.py")
+            if not path:
+                return None
+        try:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(text.get("1.0", "end-1c"))
+        except OSError as exc:
+            messagebox.showerror(APP_NAME, f"No se pudo guardar:\n{exc}")
+            return None
+        text.edit_modified(False)
+        self._replace_path(text, path)
+        self.app.log_status(f"Guardado: {os.path.basename(path)}")
+        self.app.refresh_analysis()
+        return self.current()
+
+    def _path_of(self, text: PythonText) -> str | None:
+        for path, t in self.pages.items():
+            if t is text:
+                return path
+        return None
+
+    def _replace_path(self, text: PythonText, new_path: str):
+        old = self._path_of(text)
+        if old == new_path:
+            return
+        if old:
+            del self.pages[old]
+        self.pages[new_path] = text
+        # Reconstruir la pestaña: al olvidar el child de la jerarquía Tk se
+        # pierde la opción "text" del Notebook, así que se crea una página
+        # nueva, se traslada el contenido y la posición (en la medida de lo
+        # posible) se conserva reinsertando en el índice original.
+        page = text.master
+        content = text.get("1.0", "end-1c")
+        try:
+            idx = int(self.nb.index(page))
+        except (tk.TclError, ValueError):
+            idx = "end"
+        self.nb.forget(page)
+        page.destroy()
+        new_page = ttk.Frame(self.nb)
+        try:
+            self.nb.insert(idx, new_page, text=os.path.basename(new_path))
+        except tk.TclError:
+            self.nb.insert("end", new_page, text=os.path.basename(new_path))
+        new_text = PythonText(new_page, self.app)
+        new_text.insert("1.0", content)
+        new_text.edit_modified(False)
+        new_text.highlight()
+        self.pages[new_path] = new_text
+        # conservar la posición vertical de lectura del editor anterior
+        try:
+            new_text.yview_moveto(text.yview()[0])
+        except tk.TclError:
+            pass
+        self.nb.select(new_page)
+        self.current_path = new_path
+        self.app._set_window_title()
+        self._set_modified_marker()
+
+    def _tab_changed(self, event=None):
+        text = self.current()
+        self.current_path = self._path_of(text) if text else None
+        self.app.on_tab_changed()
+
+    def _set_modified_marker(self):
+        for path, text in self.pages.items():
+            base = os.path.basename(path) if path != "<sin título>" else "Sin título"
+            marker = " ●" if text.edit_modified() else ""
+            try:
+                self.nb.tab(text.master, text=base + marker)
+            except tk.TclError:
+                continue
+
+    def editor_modified_changed(self):
+        self._set_modified_marker()
+
+
+# ---------------------------------------------------------------------------
+# Panel de análisis (árbol de proyecto + detalle de funciones)
+# ---------------------------------------------------------------------------
+
+
+class AnalysisPanel(ttk.Frame):
+    """Árbol de ficheros/clases/funciones y descripción de cada función."""
+
+    def __init__(self, master, app):
+        super().__init__(master, width=380)
+        self.app = app
+        self.pack_propagate(False)
+        self.project_analysis: analyzer.ProjectAnalysis | None = None
+
+        paned = ttk.PanedWindow(self, orient="vertical")
+        paned.pack(fill="both", expand=True)
+
+        # -- árbol del proyecto --
+        tree_frame = ttk.Frame(paned)
+        self.tree = ttk.Treeview(tree_frame, selectmode="browse")
+        self.tree.heading("#0", text="Proyecto")
+        vsb = ttk.Scrollbar(tree_frame, orient="vertical",
+                            command=self.tree.yview)
+        self.tree.configure(yscrollcommand=vsb.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        vsb.pack(side="right", fill="y")
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        paned.add(tree_frame, weight=3)
+
+        # -- detalle de la función --
+        detail_frame = ttk.LabelFrame(paned, text="Detalle de la función/bloque")
+        self.detail = tk.Text(detail_frame, height=12, wrap="word",
+                              state="disabled", font=("Segoe UI", 9))
+        dscroll = ttk.Scrollbar(detail_frame, orient="vertical",
+                                command=self.detail.yview)
+        self.detail.configure(yscrollcommand=dscroll.set)
+        self.detail.pack(side="left", fill="both", expand=True)
+        dscroll.pack(side="right", fill="y")
+        paned.add(detail_frame, weight=2)
+
+        self._nodes: dict[str, tuple] = {}
+
+    # -- construcción del árbol ---------------------------------------------
+    def rebuild(self):
+        root = self.app.project_path
+        if not root or not os.path.isdir(root):
+            self.tree.delete(*self.tree.get_children())
+            self._show_placeholder("Abre una carpeta de proyecto para analizarla.")
+            return
+        self.project_analysis = analyzer.analyze_project(root)
+        self._nodes.clear()
+        self.tree.delete(*self.tree.get_children())
+        pa = self.project_analysis
+
+        lib_folder = self.tree.insert("", "end",
+                                      text=f"Librerías ({len(pa.libraries)})",
+                                      values=("libraries", ""))
+        self._nodes[lib_folder] = ("libraries", None)
+        for name, count in sorted(pa.libraries.items(),
+                                  key=lambda kv: (-kv[1], kv[0])):
+            tipo = "stdlib" if analyzer.standard_library_usage(name) else "externa/propia"
+            item = self.tree.insert(lib_folder, "end",
+                                    text=f"{name}  (×{count})",
+                                    values=("library", name))
+            self._nodes[item] = ("library", name)
+
+        for fa in sorted(pa.files, key=lambda f: f.relpath):
+            node = self.tree.insert("", "end", text=f"📄 {fa.relpath}",
+                                    values=("file", fa.relpath))
+            self._nodes[node] = ("file", fa.relpath)
+            if fa.error:
+                self.tree.insert(node, "end", text=f"⚠ {fa.error}")
+            for cls in fa.classes:
+                bases = f"({', '.join(cls.bases)})" if cls.bases else ""
+                cnode = self.tree.insert(
+                    node, "end", text=f"class {cls.name}{bases}",
+                    values=("class", fa.relpath, cls.name))
+                self._nodes[cnode] = ("class", fa.relpath, cls.name)
+                for fn in fa.functions:
+                    if fn.parent == cls.name:
+                        self._add_function_node(cnode, fa.relpath, fn)
+            for fn in fa.definitions:
+                if fn.parent is None:
+                    self._add_function_node(node, fa.relpath, fn)
+            for blk in fa.blocks:
+                bnode = self.tree.insert(
+                    node, "end", text=f"if {blk.name}:  ▸ bloque",
+                    values=("block", fa.relpath, blk.lineno))
+                self._nodes[bnode] = ("block", fa.relpath, blk.lineno)
+
+        self._show_placeholder(
+            f"{len(pa.files)} ficheros · {pa.total_functions} funciones · "
+            f"{pa.total_classes} clases · selecciona un elemento para ver el detalle.")
+
+    def _add_function_node(self, parent, relpath, fn: analyzer.FunctionInfo):
+        icon = "ƒ" if fn.kind == "función" else "Ⓜ"
+        item = self.tree.insert(
+            parent, "end",
+            text=f"{icon} {fn.name}({', '.join(fn.args)})",
+            values=("function", fn.qualified_name, fn.lineno))
+        self._nodes[item] = ("function", fn)
+
+    def _show_placeholder(self, message: str):
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", message)
+        self.detail.configure(state="disabled")
+
+    # -- selección ------------------------------------------------------------
+    def _on_select(self, event=None):
+        item = self.tree.focus()
+        if not item or item not in self._nodes:
+            return
+        kind, data = self._nodes[item]
+        if kind == "function":
+            self._show_function(data)
+        elif kind == "class":
+            self._show_class(data[1], data[2])
+        elif kind == "library":
+            self._show_library(data)
+        elif kind == "block":
+            self._show_block(data[1], data[2])
+        elif kind == "file":
+            self.app.open_file(os.path.join(self.app.project_path, data))
+
+    def _show_function(self, fn: analyzer.FunctionInfo):
+        lines = []
+        title = f"{'async def ' if fn.is_async else 'def '}{fn.qualified_name}"
+        lines.append(title)
+        lines.append("─" * 48)
+        lines.append(f"Fichero:   {fn.filename}  (líneas {fn.lineno}–{fn.end_lineno})")
+        lines.append(f"Tipo:      {fn.kind}" + ("  [asíncrona]" if fn.is_async else ""))
+        lines.append(f"Argumentos: {', '.join(fn.args) if fn.args else '(ninguno)'}")
+        lines.append(f"Docstring: {fn.docstring or '(sin docstring)'}")
+        lines.append(f"Complejidad estimada: {fn.complexity} "
+                     f"· sentencias: {fn.statements} · devuelve valor: {'sí' if fn.returns else 'no'}")
+        if fn.categories:
+            lines.append("Categorías: " + ", ".join(fn.categories))
+        if fn.calls:
+            lines.append("Llama a: " + ", ".join(fn.calls[:12]))
+        lines.append("")
+        lines.append("¿Qué hace?")
+        lines.append("  " + analyzer.describe_function(fn))
+        self._set_detail("\n".join(lines))
+
+    def _show_class(self, relpath: str, class_name: str):
+        fa = self._find_file(relpath)
+        if fa is None:
+            return
+        cls = next((c for c in fa.classes if c.name == class_name), None)
+        if cls is None:
+            return
+        methods = [f for f in fa.functions if f.parent == class_name]
+        lines = [f"class {class_name}", "─" * 48,
+                 f"Fichero: {cls.filename}  (líneas {cls.lineno}–{cls.end_lineno})"]
+        if cls.bases:
+            lines.append("Herencia: " + ", ".join(cls.bases))
+        lines.append(f"Docstring: {cls.docstring or '(sin docstring)'}")
+        lines.append(f"Métodos: {len(methods)}")
+        for m in methods:
+            lines.append(f"  · {m.name}({', '.join(m.args)})  -> {analyzer.describe_function(m)}")
+        self._set_detail("\n".join(lines))
+
+    def _show_library(self, name: str):
+        pa = self.project_analysis
+        if pa is None or name not in pa.libraries:
+            return
+        tipo = "librería estándar" if analyzer.standard_library_usage(name) \
+            else "externa o propia del proyecto"
+        files = pa.library_files.get(name, [])
+        lines = [f"import {name}", "─" * 48,
+                 f"Tipo: {tipo}",
+                 f"Usos: {pa.libraries[name]} en {len(set(files))} fichero(s)",
+                 "Ficheros que la importan:"]
+        lines.extend(f"  · {f}" for f in sorted(set(files)))
+        self._set_detail("\n".join(lines))
+
+    def _show_block(self, relpath: str, lineno: int):
+        fa = self._find_file(relpath)
+        if fa is None:
+            return
+        blk = next((f for f in fa.blocks if f.lineno == lineno), None)
+        if blk is None:
+            return
+        lines = [f"if {blk.name}:", "─" * 48,
+                 f"Fichero: {blk.filename}  (línea {blk.lineno})",
+                 analyzer.describe_function(blk)]
+        self._set_detail("\n".join(lines))
+
+    def _find_file(self, relpath):
+        if self.project_analysis is None:
+            return None
+        return next((f for f in self.project_analysis.files
+                     if f.relpath == relpath), None)
+
+    def _set_detail(self, text: str):
+        self.detail.configure(state="normal")
+        self.detail.delete("1.0", "end")
+        self.detail.insert("1.0", text)
+        self.detail.configure(state="disabled")
+
+    # -- exportación ------------------------------------------------------------
+    def export_report(self):
+        if self.project_analysis is None:
+            messagebox.showinfo(APP_NAME, "No hay proyecto analizado.")
+            return
+        path = filedialog.asksaveasfilename(
+            defaultextension=".txt",
+            filetypes=[("Texto", "*.txt"), ("JSON", "*.json"), ("Todos", "*.*")])
+        if not path:
+            return
+        if path.lower().endswith(".json"):
+            data = {
+                "root": self.project_analysis.root,
+                "files": [{
+                    "path": f.relpath,
+                    "error": f.error,
+                    "imports": sorted(f.imports),
+                    "classes": [{"name": c.name, "lineno": c.lineno,
+                                 "docstring": c.docstring, "bases": c.bases,
+                                 "methods": [{"name": m.name, "lineno": m.lineno,
+                                              "signature": m.signature,
+                                              "docstring": m.docstring,
+                                              "description": analyzer.describe_function(m),
+                                              "complexity": m.complexity,
+                                              "calls": m.calls}
+                                             for m in f.functions if m.parent]}
+                                for c in f.classes],
+                    "functions": [{"name": m.name, "lineno": m.lineno,
+                                   "end_lineno": m.end_lineno,
+                                   "signature": m.signature,
+                                   "docstring": m.docstring,
+                                   "description": analyzer.describe_function(m),
+                                   "complexity": m.complexity,
+                                   "statements": m.statements,
+                                   "returns": m.returns,
+                                   "categories": m.categories,
+                                   "calls": m.calls}
+                                  for m in f.definitions],
+                } for f in self.project_analysis.files],
+                "libraries": self.project_analysis.libraries,
+            }
+            with open(path, "w", encoding="utf-8") as fh:
+                json.dump(data, fh, ensure_ascii=False, indent=2)
+        else:
+            with open(path, "w", encoding="utf-8") as fh:
+                fh.write(analyzer.tree_text(self.project_analysis))
+        self.app.log_status(f"Informe exportado a {path}")
+
+
+# ---------------------------------------------------------------------------
+# Búsqueda en el proyecto y diálogos
+# ---------------------------------------------------------------------------
+
+
+class SearchDialog(tk.Toplevel):
+    """Buscar / reemplazar dentro del editor."""
+
+    def __init__(self, master, app, mode: str):
+        super().__init__(master)
+        self.app = app
+        self.api = app.plugin_manager.api
+        self.mode = mode
+        self.title("Buscar y reemplazar" if mode == "replace" else "Buscar")
+        self.resizable(False, False)
+        self.attributes("-topmost", True)
+
+        frm = ttk.Frame(self, padding=10)
+        frm.pack(fill="both", expand=True)
+
+        ttk.Label(frm, text="Buscar:").grid(row=0, column=0, sticky="w")
+        self.find_var = tk.StringVar(value=app.get_selection() or "")
+        ttk.Entry(frm, textvariable=self.find_var, width=36).grid(
+            row=0, column=1, columnspan=2, sticky="ew", pady=2)
+
+        self.replace_row = ttk.Frame(frm)
+        if mode == "replace":
+            self.replace_row.grid(row=1, column=0, columnspan=3, sticky="ew")
+            ttk.Label(self.replace_row, text="Reemplazar:").pack(side="left")
+            self.replace_var = tk.StringVar()
+            ttk.Entry(self.replace_row, textvariable=self.replace_var, width=30
+                      ).pack(side="left", fill="x", expand=True, padx=4)
+
+        opts = ttk.Frame(frm)
+        opts.grid(row=2, column=0, columnspan=3, sticky="w")
+        self.case_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="Coincidir mayúsculas",
+                        variable=self.case_var).grid(row=0, column=0)
+        self.word_var = tk.BooleanVar(value=False)
+        ttk.Checkbutton(opts, text="Palabra completa",
+                        variable=self.word_var).grid(row=0, column=1, padx=8)
+
+        btns = ttk.Frame(frm)
+        btns.grid(row=3, column=0, columnspan=3, sticky="e", pady=(6, 0))
+        ttk.Button(btns, text="Buscar siguiente",
+                   command=self.find_next).pack(side="left")
+        if mode == "replace":
+            ttk.Button(btns, text="Reemplazar",
+                       command=self.replace_one).pack(side="left", padx=4)
+            ttk.Button(btns, text="Reemplazar todo",
+                       command=self.replace_all).pack(side="left")
+        ttk.Button(btns, text="Cerrar", command=self.destroy).pack(side="left", padx=(4, 0))
+        self.find_var.trace_add("write", lambda *a: None)
+        self.bind("<Return>", lambda e: self.find_next())
+        self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+    def _pattern(self):
+        text = self.find_var.get()
+        if not text:
+            return None
+        flags = 0 if self.case_var.get() else re.IGNORECASE
+        if self.word_var.get():
+            text = r"\b" + re.escape(text) + r"\b"
+        else:
+            text = re.escape(text)
+        return re.compile(text, flags)
+
+    def find_next(self):
+        editor = self.app.editor.current()
+        if editor is None:
+            return
+        pat = self._pattern()
+        if pat is None:
+            return
+        content = editor.get("1.0", "end-1c")
+        pos = self._find_in_text(pat, content, editor.index("insert"))
+        if pos is None:  # volver a empezar desde el inicio
+            pos = self._find_in_text(pat, content, "1.0")
+        if pos:
+            editor.tag_remove("sel", "1.0", "end")
+            match_text = self.find_var.get()
+            editor.tag_add("sel", pos, f"{pos}+{len(match_text)}c")
+            editor.mark_set("insert", pos)
+            editor.see(pos)
+
+    def _find_in_text(self, pat, content, from_index):
+        line, col = (int(x) for x in from_index.split("."))
+        lines = content.split("\n")
+        start_pos = sum(len(l) + 1 for l in lines[:line - 1]) + col
+        for m in pat.finditer(content, start_pos):
+            idx = f"{m.start()}"
+            line_no = content.count("\n", 0, m.start()) + 1
+            col_no = m.start() - (content.rfind("\n", 0, m.start()) + 1)
+            return f"{line_no}.{col_no}"
+        return None
+
+    def replace_one(self):
+        editor = self.app.editor.current()
+        if editor is None:
+            return
+        try:
+            sel = editor.get("sel.first", "sel.last")
+        except tk.TclError:
+            sel = None
+        pat = self._pattern()
+        if pat is None:
+            return
+        if sel is not None and pat.fullmatch(sel):
+            editor.delete("sel.first", "sel.last")
+            editor.insert("insert", self.replace_var.get())
+        self.find_next()
+
+    def replace_all(self):
+        editor = self.app.editor.current()
+        if editor is None:
+            return
+        pat = self._pattern()
+        if pat is None:
+            return
+        content = editor.get("1.0", "end-1c")
+        new_content, count = pat.subn(self.replace_var.get(), content)
+        if count:
+            editor.delete("1.0", "end")
+            editor.insert("1.0", new_content)
+            editor.edit_modified(True)
+        self.app.log_status(f"Reemplazos realizados: {count}")
+
+
+class ProjectSearchDialog(tk.Toplevel):
+    """Buscar texto en todos los ficheros del proyecto."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.title("Buscar en el proyecto")
+        self.geometry("620x420")
+
+        frm = ttk.Frame(self, padding=8)
+        frm.pack(fill="both", expand=True)
+        top = ttk.Frame(frm)
+        top.pack(fill="x")
+        ttk.Label(top, text="Texto:").pack(side="left")
+        self.query = tk.StringVar()
+        entry = ttk.Entry(top, textvariable=self.query)
+        entry.pack(side="left", fill="x", expand=True, padx=4)
+        entry.bind("<Return>", lambda e: self.run_search())
+        ttk.Button(top, text="Buscar", command=self.run_search).pack(side="left")
+
+        self.results = tk.Listbox(frm, font=("Consolas", 9))
+        self.results.pack(fill="both", expand=True, pady=6)
+        self.results.bind("<Double-Button-1>", self.open_result)
+        self.status = ttk.Label(frm, text="")
+        self.status.pack(anchor="w")
+
+    def run_search(self):
+        self.results.delete(0, "end")
+        self._hits = []
+        query = self.query.get()
+        root = self.app.project_path
+        if not query or not root:
+            return
+        count = 0
+        for path in analyzer.iter_project_files(root):
+            if not path.lower().endswith(analyzer.PY_SUFFIXES):
+                continue
+            try:
+                with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        if query.lower() in line.lower():
+                            rel = os.path.relpath(path, root)
+                            self._hits.append((path, lineno))
+                            self.results.insert(
+                                "end", f"{rel}:{lineno}: {line.strip()[:90]}")
+                            count += 1
+            except OSError:
+                continue
+        self.status.configure(text=f"{count} coincidencia(s)")
+
+    def open_result(self, event=None):
+        sel = self.results.curselection()
+        if not sel:
+            return
+        path, lineno = self._hits[sel[0]]
+        editor = self.app.open_file(path)
+        self._scroll_visible(f"{lineno}.0")
+
+
+# ---------------------------------------------------------------------------
+# Aplicación
+# ---------------------------------------------------------------------------
+
+
+class TurboPyApp:
+    VERSION = APP_VERSION
+
+    def __init__(self, root: tk.Tk, project_path: str | None = None):
+        self.root = root
+        root.title(APP_NAME)
+        root.geometry("1280x800")
+        root.minsize(800, 500)
+
+        self.project_path = None
+        self.font_size = 11
+        self._last_search_term = ""
+        self._plugin_items: list[tuple] = []
+
+        self._configure_styles()
+        self._build_layout()
+        self.editor = NotebookEditor(self.main_area, self)
+        self.editor.grid(row=0, column=0, sticky="nsew")
+
+        self.plugin_manager = PluginManager(app=self, plugin_dirs=self._plugin_dirs())
+        self._load_plugins()
+
+        if project_path:
+            self.open_project(project_path)
+        root.protocol("WM_DELETE_WINDOW", self._on_close)
+        root.bind_all("<Control-equal>", lambda e: self.zoom(1))
+        root.bind_all("<Control-minus>", lambda e: self.zoom(-1))
+        root.bind_all("<Control-0>", lambda e: self.zoom(0))
+
+    # -- configuración visual --------------------------------------------------
+    def _configure_styles(self):
+        style = ttk.Style()
+        try:
+            style.theme_use("clam")
+        except tk.TclError:
+            pass
+        style.configure("TNotebook.Tab", padding=(10, 4))
+        style.configure("Status.TLabel", padding=(8, 3))
+        style.configure("Treeview", rowheight=22)
+
+    def _plugin_dirs(self) -> list[str]:
+        here = os.path.dirname(os.path.abspath(__file__))
+        dirs = [os.path.join(here, "plugins")]
+        user_dir = os.path.join(os.path.expanduser("~"), f".{APP_NAME}", "plugins")
+        dirs.append(user_dir)
+        return dirs
+
+    # -- construcción de la interfaz --------------------------------------------
+    def _build_layout(self):
+        # menú
+        menubar = tk.Menu(self.root)
+        file_menu = tk.Menu(menubar, tearoff=0)
+        file_menu.add_command(label="Nuevo fichero", accelerator="Ctrl+N",
+                              command=self.new_file)
+        file_menu.add_command(label="Abrir fichero…", accelerator="Ctrl+O",
+                              command=self.open_file_dialog)
+        file_menu.add_command(label="Abrir carpeta…", accelerator="Ctrl+K Ctrl+O",
+                              command=self.open_folder_dialog)
+        file_menu.add_separator()
+        file_menu.add_command(label="Guardar", accelerator="Ctrl+S",
+                              command=self.save_file)
+        file_menu.add_command(label="Guardar como…", accelerator="Ctrl+Shift+S",
+                              command=lambda: self.save_file(save_as=True))
+        file_menu.add_command(label="Cerrar fichero", accelerator="Ctrl+W",
+                              command=lambda: self.editor.close_current())
+        file_menu.add_separator()
+        file_menu.add_command(label="Salir", accelerator="Alt+F4",
+                              command=self._on_close)
+        menubar.add_cascade(label="Archivo", menu=file_menu)
+
+        edit_menu = tk.Menu(menubar, tearoff=0)
+        edit_menu.add_command(label="Deshacer", accelerator="Ctrl+Z",
+                              command=self._undo)
+        edit_menu.add_command(label="Rehacer", accelerator="Ctrl+Y",
+                              command=self._redo)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Cortar", accelerator="Ctrl+X",
+                              command=self._cut)
+        edit_menu.add_command(label="Copiar", accelerator="Ctrl+C",
+                              command=self._copy)
+        edit_menu.add_command(label="Pegar", accelerator="Ctrl+V",
+                              command=self._paste)
+        edit_menu.add_separator()
+        edit_menu.add_command(label="Buscar…", accelerator="Ctrl+F",
+                              command=self.search_dialog)
+        edit_menu.add_command(label="Buscar y reemplazar…", accelerator="Ctrl+H",
+                              command=self.replace_dialog)
+        edit_menu.add_command(label="Ir a línea…", accelerator="Ctrl+G",
+                              command=self.go_to_line_dialog)
+        edit_menu.add_command(label="Buscar en el proyecto…",
+                              accelerator="Ctrl+Shift+F",
+                              command=self.project_search_dialog)
+        menubar.add_cascade(label="Editar", menu=edit_menu)
+
+        proj_menu = tk.Menu(menubar, tearoff=0)
+        proj_menu.add_command(label="Abrir carpeta…",
+                              command=self.open_folder_dialog)
+        proj_menu.add_command(label="Re-analizar proyecto",
+                              command=self.refresh_analysis)
+        proj_menu.add_separator()
+        proj_menu.add_command(label="Exportar informe de análisis…",
+                              command=self.export_report)
+        menubar.add_cascade(label="Proyecto", menu=proj_menu)
+
+        self.plugin_menu = tk.Menu(menubar, tearoff=0)
+        self.plugin_menu.add_command(label="Recargar plugins…",
+                                command=self.reload_plugins)
+        self.plugin_menu.add_command(label="Cargar plugin desde fichero…",
+                                command=self.load_plugin_dialog)
+        menubar.add_cascade(label="Plugins", menu=self.plugin_menu)
+
+        help_menu = tk.Menu(menubar, tearoff=0)
+        help_menu.add_command(label="Acerca de turbopy", command=self.about)
+        menubar.add_cascade(label="Ayuda", menu=help_menu)
+        self.root.configure(menu=menubar)
+
+        # barra de herramientas
+        toolbar = ttk.Frame(self.root, padding=(4, 2))
+        toolbar.pack(side="top", fill="x")
+        for text, cmd in (("Nueva pestaña", self.new_file),
+                          ("Abrir", self.open_file_dialog),
+                          ("Abrir carpeta", self.open_folder_dialog),
+                          ("Guardar", self.save_file),
+                          ("Buscar", self.search_dialog),
+                          ("Reemplazar", self.replace_dialog),
+                          ("Ir a línea", self.go_to_line_dialog),
+                          ("Analizar", self.refresh_analysis)):
+            ttk.Button(toolbar, text=text, command=cmd).pack(side="left", padx=2)
+
+        # área principal con panel lateral
+        self.main_area = ttk.Frame(self.root)
+        self.main_area.pack(fill="both", expand=True)
+        self.main_area.rowconfigure(0, weight=1)
+        self.main_area.columnconfigure(0, weight=5)
+        self.main_area.columnconfigure(1, weight=2)
+
+        self.analysis_panel = AnalysisPanel(self.main_area, self)
+        self.analysis_panel.grid(row=0, column=1, sticky="nsew", padx=(2, 0))
+
+        # barra de estado
+        status = ttk.Frame(self.root)
+        status.pack(side="bottom", fill="x")
+        self.status_var = tk.StringVar(value="Listo")
+        ttk.Label(status, textvariable=self.status_var,
+                  style="Status.TLabel").pack(side="left")
+        self.position_var = tk.StringVar(value="Ln 1, Col 1")
+        ttk.Label(status, textvariable=self.position_var,
+                  style="Status.TLabel").pack(side="right")
+        self._bind_shortcuts()
+
+    def _bind_shortcuts(self):
+        b = self.root.bind
+        b("<Control-n>", lambda e: self.new_file())
+        b("<Control-o>", lambda e: self.open_file_dialog())
+        b("<Control-s>", lambda e: self.save_file())
+        b("<Control-Shift-s>", lambda e: self.save_file(save_as=True))
+        b("<Control-w>", lambda e: self.editor.close_current())
+        b("<Control-f>", lambda e: self.search_dialog())
+        b("<Control-h>", lambda e: self.replace_dialog())
+        b("<Control-g>", lambda e: self.go_to_line_dialog())
+        b("<Control-Shift-f>", lambda e: self.project_search_dialog())
+        b("<Control-b>", lambda e: self.refresh_analysis())
+        b("<Control-z>", lambda e: self._undo())
+        b("<Control-y>", lambda e: self._redo())
+
+    # -- comandos de ficheros ----------------------------------------------------
+    def new_file(self):
+        text = self.editor.new_file()
+        text.highlight()
+        self._set_window_title()
+
+    def open_file_dialog(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("Python", "*.py *.pyw *.pyi"),
+                       ("Texto", "*.txt *.md"), ("Todos", "*.*")])
+        if path:
+            self.open_file(path)
+
+    def open_file(self, path: str):
+        text = self.editor.open_file(path)
+        text.focus_set()
+        self.refresh_analysis()
+        self._set_window_title()
+        self.log_status(f"Abierto: {os.path.basename(path)}")
+        return text
+
+    def open_folder_dialog(self):
+        path = filedialog.askdirectory()
+        if path:
+            self.open_project(path)
+
+    def open_project(self, path: str):
+        path = os.path.abspath(path)
+        if not os.path.isdir(path):
+            messagebox.showerror(APP_NAME, "La carpeta no existe.")
+            return
+        self.project_path = path
+        self.refresh_analysis()
+        self.log_status(f"Proyecto abierto: {path}")
+        self._set_window_title()
+
+    def save_file(self, text=None, save_as: bool = False):
+        """Guarda y devuelve el widget editor vigente (o None si se cancela)."""
+        return self.editor.save(text, save_as=save_as)
+
+    def close_file(self):
+        self.editor.close_current()
+
+    # -- acciones de edición -------------------------------------------------------
+    def _scroll_visible(self, index: str):
+        """Mueve el cursor y garantiza que la línea quede visible."""
+        ed = self.editor.current()
+        if ed is None:
+            return
+        try:
+            ed.mark_set("insert", index)
+        except tk.TclError:
+            return
+        # «see» marca la línea como visible; se refrescan los números
+        # tanto de inmediato como en el siguiente ciclo de eventos, porque
+        # el primer «see» puede ejecutarse antes de que el Text mapee.
+        ed.see(index)
+        ed._refresh_line_numbers()
+        ed._schedule_line_numbers()
+        try:
+            ed._line_numbers.yview_moveto(ed.yview()[0])
+        except tk.TclError:
+            pass
+
+    def _undo(self):
+        ed = self.editor.current()
+        if ed:
+            try:
+                ed.edit_undo()
+            except tk.TclError:
+                pass
+
+    def _redo(self):
+        ed = self.editor.current()
+        if ed:
+            try:
+                ed.edit_redo()
+            except tk.TclError:
+                pass
+
+    def _cut(self):
+        ed = self.editor.current()
+        if ed:
+            ed.event_generate("<<Cut>>")
+
+    def _copy(self):
+        ed = self.editor.current()
+        if ed:
+            ed.event_generate("<<Copy>>")
+
+    def _paste(self):
+        ed = self.editor.current()
+        if ed:
+            ed.event_generate("<<Paste>>")
+
+    def get_selection(self) -> str:
+        ed = self.editor.current()
+        if ed is None:
+            return ""
+        try:
+            return ed.get("sel.first", "sel.last")
+        except tk.TclError:
+            return ""
+
+    def search_dialog(self):
+        SearchDialog(self.root, self, "find")
+
+    def replace_dialog(self):
+        SearchDialog(self.root, self, "replace")
+
+    def project_search_dialog(self):
+        ProjectSearchDialog(self.root, self)
+
+    def go_to_line_dialog(self):
+        ed = self.editor.current()
+        if ed is None:
+            return
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Ir a línea")
+        dlg.attributes("-topmost", True)
+        dlg.resizable(False, False)
+        frm = ttk.Frame(dlg, padding=10)
+        frm.pack()
+        var = tk.StringVar(value="1")
+        ttk.Label(frm, text="Número de línea:").pack(side="left")
+        entry = ttk.Entry(frm, textvariable=var, width=8)
+        entry.pack(side="left", padx=4)
+        entry.focus_set()
+
+        def go(event=None):
+            try:
+                lineno = max(1, int(var.get()))
+                self._scroll_visible(f"{lineno}.0")
+                ed.focus_set()
+            except (tk.TclError, ValueError):
+                pass
+            dlg.destroy()
+
+        ttk.Button(frm, text="Ir", command=go).pack(side="left")
+        entry.bind("<Return>", go)
+
+    # -- zoom -------------------------------------------------------------------
+    def zoom(self, direction: int):
+        if direction == 0:
+            self.font_size = 11
+        else:
+            self.font_size = max(8, min(28, self.font_size + direction))
+        for text in self.editor.pages.values():
+            text.set_font_size(self.font_size)
+            text.highlight()
+        self.log_status(f"Tamaño de fuente: {self.font_size}")
+
+    # -- estado -------------------------------------------------------------------
+    def log_status(self, message: str):
+        self.status_var.set(message)
+
+    def set_status(self, message: str):
+        """Usada por plugins vía API."""
+        self.log_status(message)
+
+    def log_plugin_message(self, message: str):
+        print(f"[plugin] {message}")
+
+    def update_cursor_position(self):
+        ed = self.editor.current()
+        if ed is None:
+            self.position_var.set("Ln -, Col -")
+            return
+        idx = ed.index("insert")
+        line, col = idx.split(".")
+        self.position_var.set(f"Ln {line}, Col {int(col) + 1}")
+        ed._schedule_line_numbers()
+
+    def _go_to_line(self, lineno: int):
+        """Ir a una línea: mueve el cursor y la deja visible."""
+        ed = self.editor.current()
+        if ed is None:
+            return
+        self._scroll_visible(f"{max(1, int(lineno))}.0")
+        ed.focus_set()
+
+    def on_tab_changed(self):
+        ed = self.editor.current()
+        if ed is not None:
+            ed.focus_set()
+            ed.highlight()
+        self.update_cursor_position()
+
+    def editor_modified_changed(self):
+        self.editor._set_modified_marker()
+        ed = self.editor.current()
+        if ed is not None:
+            ed._schedule_line_numbers()
+
+    def _set_window_title(self):
+        name = None
+        ed = self.editor.current()
+        if ed is not None:
+            for path, text in self.editor.pages.items():
+                if text is ed:
+                    name = os.path.basename(path) if path != "<sin título>" else "Sin título"
+        title = APP_NAME
+        if name:
+            title = f"{name}{' ●' if ed and ed.edit_modified() else ''} — {APP_NAME}"
+        self.root.title(title)
+
+    def _on_close(self):
+        # avisar de ficheros sin guardar
+        for text in list(self.editor.pages.values()):
+            if text.edit_modified():
+                name = self.editor._tab_name(text) or "sin título"
+                answer = messagebox.askyesnocancel(
+                    APP_NAME, f"¿Guardar cambios de {name}?")
+                if answer is None:
+                    return
+                if answer:
+                    self.editor.save(text)
+        self.root.destroy()
+
+    # -- análisis -----------------------------------------------------------------
+    def refresh_analysis(self):
+        self.analysis_panel.rebuild()
+
+    def export_report(self):
+        self.analysis_panel.export_report()
+
+    # -- plugins -------------------------------------------------------------------
+    def _load_plugins(self):
+        for path in self.plugin_manager.discover():
+            info = self.plugin_manager.load_file(path)
+            self._register_plugin_ui(info)
+        for name, info in self.plugin_manager.plugins.items():
+            if info.error:
+                self.log_status(f"Plugin «{name}» falló: {info.error.splitlines()[0]}")
+
+    def _register_plugin_ui(self, info):
+        """Añade las entradas de menú/comandos que registró el plugin."""
+        for label, callback in info.menu_entries:
+            self.plugin_menu.add_separator()
+            self.plugin_menu.add_command(label=label, command=callback)
+            self._plugin_items.append((label, callback))
+        for cname, cb in info.commands.items():
+            self._plugin_items.append((cname, cb))
+
+    def register_plugin_menu_item(self, label: str, callback):
+        self.plugin_menu.add_separator()
+        self.plugin_menu.add_command(label=f"[plugin] {label}", command=callback)
+        self._plugin_items.append((label, callback))
+
+    def register_plugin_command(self, name: str, callback):
+        self._plugin_items.append((name, callback))
+
+    def reload_plugins(self):
+        for name in list(self.plugin_manager.plugins):
+            self.plugin_manager.unload(name)
+        self._plugin_items.clear()
+        # reconstruir menú de plugins
+        for path in self.plugin_manager.discover():
+            info = self.plugin_manager.load_file(path)
+            self._register_plugin_ui(info)
+        self.log_status(f"Plugins recargados: {len(self.plugin_manager.plugins)}")
+
+    def load_plugin_dialog(self):
+        path = filedialog.askopenfilename(
+            filetypes=[("Plugin Python", "*.py"), ("Todos", "*.*")])
+        if not path:
+            return
+        info = self.plugin_manager.load_file(path)
+        self._register_plugin_ui(info)
+        if info.error:
+            messagebox.showerror(APP_NAME, f"Error al cargar el plugin:\n{info.error}")
+        else:
+            self.log_status(f"Plugin cargado: {info.name}")
+
+    def _on_plugin_loaded(self, name, info):
+        return info
+
+    def show_info(self, title: str, message: str):
+        messagebox.showinfo(title, message)
+
+    def about(self):
+        plugins = ", ".join(self.plugin_manager.plugins) or "ninguno"
+        messagebox.showinfo(
+            f"Acerca de {APP_NAME}",
+            f"{APP_NAME} {APP_VERSION}\n\n"
+            "Editor de desarrollo para Python con analizador de código y plugins.\n\n"
+            f"Plugins cargados: {plugins}")
+
+    # -- API pública usada por plugins --------------------------------------------
+    def get_editor_text(self) -> str:
+        ed = self.editor.current()
+        return ed.get("1.0", "end-1c") if ed else ""
+
+
+# ---------------------------------------------------------------------------
+# Punto de entrada
+# ---------------------------------------------------------------------------
+
+
+def _safe_print(text: str):
+    """Imprime en consolas Windows con codificaciones limitadas."""
+    try:
+        print(text)
+    except UnicodeEncodeError:
+        enc = getattr(sys.stdout, "encoding", None) or "ascii"
+        print(text.encode(enc, errors="replace").decode(enc, errors="replace"))
+
+
+def main_cli(argv: list[str]) -> int:
+    """Modo línea de comandos del analizador:
+    turbopy.py --analyze CARPETA [-o INFORME] [--json]
+    """
+    target = None
+    output = None
+    as_json = False
+    i = 0
+    while i < len(argv):
+        arg = argv[i]
+        if arg == "--analyze":
+            i += 1
+            if i >= len(argv):
+                print("Uso: turbopy.py --analyze CARPETA [-o INFORME] [--json]")
+                return 2
+            target = argv[i]
+        elif arg == "-o" and i + 1 < len(argv):
+            i += 1
+            output = argv[i]
+        elif arg == "--json":
+            as_json = True
+        else:
+            print(f"Opción desconocida: {arg}")
+            return 2
+        i += 1
+    if target is None:
+        print("Indica la carpeta a analizar: turbopy.py --analyze CARPETA")
+        return 2
+    if not os.path.isdir(target):
+        print(f"No es una carpeta válida: {target}")
+        return 2
+
+    pa = analyzer.analyze_project(target)
+    if as_json:
+        data = {
+            "root": pa.root,
+            "files": [{
+                "path": f.relpath,
+                "error": f.error,
+                "imports": sorted(f.imports),
+                "classes": [{"name": c.name, "bases": c.bases,
+                             "docstring": c.docstring, "lineno": c.lineno}
+                            for c in f.classes],
+                "functions": [{"name": m.name, "lineno": m.lineno,
+                               "signature": m.signature,
+                               "docstring": m.docstring,
+                               "description": analyzer.describe_function(m),
+                               "complexity": m.complexity,
+                               "calls": m.calls, "categories": m.categories}
+                              for m in f.definitions],
+            } for f in pa.files],
+            "libraries": pa.libraries,
+        }
+        text = json.dumps(data, ensure_ascii=False, indent=2)
+    else:
+        text = analyzer.tree_text(pa)
+
+    if output:
+        with open(output, "w", encoding="utf-8") as fh:
+            fh.write(text)
+        _safe_print(f"Informe escrito en: {output}")
+    else:
+        _safe_print(text)
+    return 0
+
+
+def main(argv: list[str] | None = None):
+    argv = list(sys.argv[1:] if argv is None else argv)
+    if "--analyze" in argv:
+        return main_cli(argv)
+
+    project = None
+    for arg in argv:
+        if not arg.startswith("-") and os.path.isdir(arg):
+            project = arg
+            break
+
+    root = tk.Tk()
+    app = TurboPyApp(root, project_path=project)
+    root.mainloop()
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
