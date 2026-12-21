@@ -131,6 +131,7 @@ class PythonText(tk.Text):
                          tabs=("4c",), **kw)
         self.app = app
         self._font_family = app.editor_font_family
+        self._saved_content = ""
         # Fuentes compartidas (permiten cambiar el tamaño con el zoom).
         import tkinter.font as tkfont
         self._fonts = {
@@ -185,6 +186,9 @@ class PythonText(tk.Text):
         self.bind("<MouseWheel>", self._on_wheel)          # Windows
         self.bind("<Button-4>", self._on_wheel_linux)      # Linux
         self.bind("<Button-5>", self._on_wheel_linux)
+        self.bind("<Control-z>", self._undo, add="+")
+        self.bind("<Control-y>", self._redo, add="+")
+        self.bind("<Control-Shift-Z>", self._redo, add="+")
         self.bind("<<Modified>>", self._on_modified)
         self._dirty = False
         self.apply_theme(self.app._palette())
@@ -217,6 +221,22 @@ class PythonText(tk.Text):
             color = (palette["syntax"].get(name, light_color)
                      if palette["mode"] == "noche" else light_color)
             self.tag_configure(name, foreground=color)
+
+    def _undo(self, event=None):
+        try:
+            self.edit_undo()
+        except tk.TclError:
+            pass
+        self.app.update_cursor_position()
+        return "break"
+
+    def _redo(self, event=None):
+        try:
+            self.edit_redo()
+        except tk.TclError:
+            pass
+        self.app.update_cursor_position()
+        return "break"
 
     def highlight_range(self, start_line: int, end_line: int):
         """Resalta un bloque y lleva el cursor a su primera línea."""
@@ -322,8 +342,8 @@ class PythonText(tk.Text):
     def _on_modified(self, event=None):
         if not self.edit_modified():
             return
-        self._dirty = True
         self.edit_modified(False)
+        self._dirty = self.get("1.0", "end-1c") != self._saved_content
         self.highlight_async()
         self.app.editor_modified_changed()
 
@@ -474,8 +494,10 @@ class NotebookEditor(ttk.Frame):
         page = ttk.Frame(self.nb)
         text = PythonText(page, self.app)
         text.insert("1.0", content)
-        text._dirty = False
+        text.edit_reset()
         text.edit_modified(False)
+        text._saved_content = content
+        text._dirty = False
         self.pages[path] = text
         name = os.path.basename(path)
         self.nb.add(page, text=name)
@@ -714,14 +736,16 @@ class NotebookEditor(ttk.Frame):
                 parent=self.app.root)
             return None
         try:
+            content = text.get("1.0", "end-1c")
             with open(path, "w", encoding="utf-8") as fh:
-                fh.write(text.get("1.0", "end-1c"))
+                fh.write(content)
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"No se pudo guardar:\n{exc}",
                                  parent=self.app.root)
             return None
         text._dirty = False
         text.edit_modified(False)
+        text._saved_content = content
         self._replace_path(text, path)
         self.app.log_status(f"Guardado: {os.path.basename(path)}")
         self.app.refresh_analysis()
@@ -1795,13 +1819,23 @@ class TurboPyApp:
         self.plugin_manager = PluginManager(app=self, plugin_dirs=self._plugin_dirs())
         self._load_plugins()
 
+        saved_project = self.settings["project_path"]
         if project_path:
             self.open_project(project_path)
+        elif saved_project and os.path.isdir(saved_project):
+            self.open_project(saved_project)
+        self._restore_open_files()
         root.protocol("WM_DELETE_WINDOW", self._on_close)
+        self._window_maximized = (
+            self.settings["window_maximized"]
+            or self.settings["window_state"] == "zoomed")
+        self._window_restore_after = None
+        root.bind("<Configure>", self._track_window_state, add="+")
         root.bind_all("<Control-equal>", lambda e: self.zoom(1))
         root.bind_all("<Control-minus>", lambda e: self.zoom(-1))
         root.bind_all("<Control-0>", lambda e: self.zoom(0))
-        self._center_window()
+        if not self._restore_window_geometry():
+            self._center_window()
 
     def _set_app_icon(self):
         icon_path = os.path.join(APP_DIR, "turbopy_icon.xbm")
@@ -1843,6 +1877,13 @@ class TurboPyApp:
             "libraries_dir": LIBRARIES_DIR,
             "plugin_dir": os.path.join(
                 os.path.expanduser("~"), f".{APP_NAME}", "plugins"),
+            "window_geometry": "",
+            "window_state": "normal",
+            "window_maximized": False,
+            "project_path": "",
+            "open_files": [],
+            "active_file": "",
+            "cursor_positions": {},
         }
         try:
             with open(self.settings_path, "r", encoding="utf-8") as fh:
@@ -1873,6 +1914,34 @@ class TurboPyApp:
             if not isinstance(settings[key], str) or not settings[key].strip():
                 settings[key] = path_defaults[key]
             settings[key] = os.path.abspath(os.path.expanduser(settings[key]))
+        if not isinstance(settings["window_geometry"], str):
+            settings["window_geometry"] = ""
+        if (not isinstance(settings["window_state"], str)
+                or settings["window_state"] not in ("normal", "zoomed")):
+            settings["window_state"] = "normal"
+        if not isinstance(settings["window_maximized"], bool):
+            settings["window_maximized"] = settings["window_state"] == "zoomed"
+        for key in ("project_path", "active_file"):
+            value = settings[key]
+            settings[key] = (os.path.abspath(os.path.expanduser(value))
+                             if isinstance(value, str) and value.strip() else "")
+        open_files = settings["open_files"]
+        if not isinstance(open_files, list):
+            open_files = []
+        settings["open_files"] = list(dict.fromkeys(
+            os.path.abspath(os.path.expanduser(path))
+            for path in open_files
+            if isinstance(path, str) and path.strip()))
+        positions = settings["cursor_positions"]
+        if not isinstance(positions, dict):
+            positions = {}
+        settings["cursor_positions"] = {
+            os.path.abspath(os.path.expanduser(path)): position
+            for path, position in positions.items()
+            if isinstance(path, str) and path.strip()
+            and isinstance(position, str)
+            and re.fullmatch(r"\d+\.\d+", position)
+        }
         return settings
 
     # -- configuración visual --------------------------------------------------
@@ -1881,6 +1950,7 @@ class TurboPyApp:
             return {
                 "mode": "noche", "bg": "#1e1e1e", "surface": "#252526",
                 "fg": "#d4d4d4", "muted": "#9da0a6",
+                "border": "#354957",
                 "tab_bg": "#2d2d30", "tab_active": "#37373d",
                 "tab_selected": "#1e1e1e", "tab_fg": "#9da0a6",
                 "tab_selected_fg": "#ffffff",
@@ -1899,6 +1969,7 @@ class TurboPyApp:
         return {
             "mode": "actual", "bg": "#f0f0f0", "surface": "#ffffff",
             "fg": "#202124", "muted": "#666666",
+            "border": "#c7c7c7",
             "tab_bg": "#e5e5e5", "tab_active": "#f4f4f4",
             "tab_selected": "#ffffff", "tab_fg": "#555555",
             "tab_selected_fg": "#202124",
@@ -1925,6 +1996,12 @@ class TurboPyApp:
         for name in ("TFrame", "TLabelframe", "TLabelframe.Label", "TLabel"):
             style.configure(name, background=palette["bg"],
                             foreground=palette["fg"])
+        for name in ("TLabelframe", "TButton", "TEntry", "TCombobox",
+                     "TSpinbox", "TNotebook", "Treeview.Heading"):
+            style.configure(name, bordercolor=palette["border"],
+                            lightcolor=palette["border"],
+                            darkcolor=palette["border"])
+        style.configure("TSeparator", background=palette["border"])
         for name in ("TButton", "TCheckbutton", "TRadiobutton"):
             style.configure(name, background=palette["bg"],
                             foreground=palette["fg"])
@@ -1932,6 +2009,11 @@ class TurboPyApp:
         style.configure("TEntry", fieldbackground=palette["surface"],
                         foreground=palette["fg"])
         style.configure("TCombobox", fieldbackground=palette["surface"],
+                        foreground=palette["fg"])
+        style.map("TCombobox",
+                  fieldbackground=[("readonly", palette["surface"])],
+                  foreground=[("readonly", palette["fg"])])
+        style.configure("TSpinbox", fieldbackground=palette["surface"],
                         foreground=palette["fg"])
         style.configure("TNotebook", background=palette["bg"], borderwidth=0)
         style.configure("TNotebook.Tab", padding=(10, 4),
@@ -2052,6 +2134,127 @@ class TurboPyApp:
             return False
         return True
 
+    def _restore_open_files(self):
+        for path in self.settings["open_files"]:
+            if not os.path.isfile(path):
+                continue
+            try:
+                text = self.editor.open_file(path, focus=False)
+            except (OSError, tk.TclError):
+                continue
+            position = self.settings["cursor_positions"].get(path)
+            if position:
+                try:
+                    text.mark_set("insert", position)
+                    text.see("insert")
+                except tk.TclError:
+                    pass
+
+        active_file = self.settings["active_file"]
+        text = self.editor.pages.get(active_file)
+        if text is not None:
+            self.editor.nb.select(text.master)
+            self.editor._sync_selection()
+            self.update_cursor_position()
+
+    def _restore_window_geometry(self):
+        geometry = self.settings["window_geometry"]
+        match = re.fullmatch(r"(\d+)x(\d+)([+-]\d+)([+-]\d+)", geometry)
+        if not match:
+            return False
+        width, height, x, y = map(int, match.groups())
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        width = min(max(width, min(800, screen_width)), screen_width)
+        height = min(max(height, min(500, screen_height)), screen_height)
+        x = max(0, min(x, screen_width - width))
+        y = max(0, min(y, screen_height - height))
+        try:
+            self.root.geometry(f"{width}x{height}+{x}+{y}")
+            if (self.settings["window_maximized"]
+                    or self.settings["window_state"] == "zoomed"):
+                self.root.state("zoomed")
+                self._window_maximized = True
+        except tk.TclError:
+            return False
+        return True
+
+    def _window_is_maximized(self):
+        if sys.platform == "win32":
+            try:
+                import ctypes
+
+                frame = self.root.tk.call("wm", "frame", self.root._w)
+                hwnd = ctypes.c_void_p(int(str(frame), 0))
+                return bool(ctypes.windll.user32.IsZoomed(hwnd))
+            except (AttributeError, OSError, TypeError, ValueError, tk.TclError):
+                pass
+        return self.root.state() == "zoomed"
+
+    def _track_window_state(self, event):
+        if event.widget is not self.root:
+            return
+        if self.root.state() in {"iconic", "withdrawn"}:
+            return
+        maximized = self._window_is_maximized()
+        if maximized:
+            if self._window_restore_after is not None:
+                self.root.after_cancel(self._window_restore_after)
+                self._window_restore_after = None
+            if self._window_maximized:
+                return
+            self._window_maximized = True
+            self._save_window_maximized(True)
+        elif self._window_maximized and self._window_restore_after is None:
+            self._window_restore_after = self.root.after(
+                300, self._commit_window_restore)
+
+    def _commit_window_restore(self):
+        self._window_restore_after = None
+        try:
+            if (self.root.state() in {"iconic", "withdrawn"}
+                    or self._window_is_maximized()):
+                return
+        except tk.TclError:
+            return
+        if not self._window_maximized:
+            return
+        self._window_maximized = False
+        self._save_window_maximized(False)
+
+    def _save_window_maximized(self, maximized):
+        self.settings.update({
+            "window_state": "zoomed" if maximized else "normal",
+            "window_maximized": maximized,
+        })
+        self._save_settings()
+
+    def _save_session_state(self):
+        try:
+            geometry = self.root.geometry()
+        except tk.TclError:
+            geometry = ""
+
+        open_files = []
+        cursor_positions = {}
+        for path, text in self.editor.pages.items():
+            if path.startswith("<sin título"):
+                continue
+            open_files.append(path)
+            try:
+                cursor_positions[path] = text.index("insert")
+            except tk.TclError:
+                pass
+        active = self.editor.current()
+        self.settings.update({
+            "window_geometry": geometry,
+            "project_path": self.project_path or "",
+            "open_files": open_files,
+            "active_file": self.editor._path_of(active) if active else "",
+            "cursor_positions": cursor_positions,
+        })
+        self._save_settings()
+
     def apply_preferences(self, *, ui_font_family, ui_font_size,
                           editor_font_family, editor_font_size, color_mode,
                           python_dir, libraries_dir, plugin_dir):
@@ -2065,7 +2268,7 @@ class TurboPyApp:
         self.python_executable = os.path.join(self.python_dir, "python.exe")
         self.libraries_dir = libraries_dir
         self.plugin_dir = plugin_dir
-        self.settings = {
+        self.settings.update({
             "ui_font_family": self.ui_font_family,
             "ui_font_size": self.ui_font_size,
             "editor_font_family": self.editor_font_family,
@@ -2074,7 +2277,7 @@ class TurboPyApp:
             "python_dir": self.python_dir,
             "libraries_dir": self.libraries_dir,
             "plugin_dir": self.plugin_dir,
-        }
+        })
         self._save_settings()
         self._apply_theme()
         if hasattr(self, "plugin_manager") and previous_plugin_dir != self.plugin_dir:
@@ -2251,8 +2454,6 @@ class TurboPyApp:
         b("<Control-g>", lambda e: self.go_to_line_dialog())
         b("<Control-Shift-f>", lambda e: self.project_search_dialog())
         b("<Control-b>", lambda e: self.refresh_analysis())
-        b("<Control-z>", lambda e: self._undo())
-        b("<Control-y>", lambda e: self._redo())
 
     # -- comandos de ficheros ----------------------------------------------------
     def new_file(self):
@@ -2682,6 +2883,7 @@ class TurboPyApp:
                 if answer:
                     if self.editor.save(text) is None:
                         return
+        self._save_session_state()
         for process in tuple(self._running_processes):
             if process.poll() is None:
                 process.terminate()
