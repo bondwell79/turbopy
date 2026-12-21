@@ -437,7 +437,8 @@ class NotebookEditor(ttk.Frame):
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
         except OSError as exc:
-            messagebox.showerror(APP_NAME, f"No se pudo abrir:\n{exc}")
+            messagebox.showerror(APP_NAME, f"No se pudo abrir:\n{exc}",
+                                 parent=self.app.root)
             raise
         # Cada fichero vive en su propio frame-página dentro del Notebook:
         # grid() sólo funciona correctamente sobre un frame normal, no sobre
@@ -548,7 +549,8 @@ class NotebookEditor(ttk.Frame):
         name = self._tab_name(widget)
         if widget._dirty:
             answer = messagebox.askyesnocancel(
-                APP_NAME, f"¿Guardar cambios de {name}?")
+                APP_NAME, f"¿Guardar cambios de {name}?",
+                parent=self.app.root)
             if answer is None:
                 return
             if answer:
@@ -668,7 +670,7 @@ class NotebookEditor(ttk.Frame):
             }
             if initial_path:
                 options["initialdir"] = os.path.dirname(initial_path)
-            path = filedialog.asksaveasfilename(**options)
+            path = filedialog.asksaveasfilename(parent=self.app.root, **options)
             if not path:
                 return None
         path = os.path.abspath(path)
@@ -679,13 +681,15 @@ class NotebookEditor(ttk.Frame):
                              == normalized_path), None)
         if already_open:
             messagebox.showerror(
-                APP_NAME, f"El fichero ya está abierto en otra pestaña:\n{already_open}")
+                APP_NAME, f"El fichero ya está abierto en otra pestaña:\n{already_open}",
+                parent=self.app.root)
             return None
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text.get("1.0", "end-1c"))
         except OSError as exc:
-            messagebox.showerror(APP_NAME, f"No se pudo guardar:\n{exc}")
+            messagebox.showerror(APP_NAME, f"No se pudo guardar:\n{exc}",
+                                 parent=self.app.root)
             return None
         text._dirty = False
         text.edit_modified(False)
@@ -1162,11 +1166,13 @@ class AnalysisPanel(ttk.Frame):
     # -- exportación ------------------------------------------------------------
     def export_report(self):
         if self.project_analysis is None:
-            messagebox.showinfo(APP_NAME, "No hay proyecto analizado.")
+            messagebox.showinfo(APP_NAME, "No hay proyecto analizado.",
+                                parent=self.app.root)
             return
         path = filedialog.asksaveasfilename(
             defaultextension=".txt",
-            filetypes=[("Texto", "*.txt"), ("JSON", "*.json"), ("Todos", "*.*")])
+            filetypes=[("Texto", "*.txt"), ("JSON", "*.json"), ("Todos", "*.*")],
+            parent=self.app.root)
         if not path:
             return
         if path.lower().endswith(".json"):
@@ -1264,6 +1270,7 @@ class SearchDialog(tk.Toplevel):
         self.find_var.trace_add("write", self._query_changed)
         self.bind("<Return>", lambda e: self.find_next())
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+        app._center_popup(self)
 
     def _query_changed(self, *_):
         self._clear_search_match()
@@ -1407,6 +1414,7 @@ class ProjectSearchDialog(tk.Toplevel):
         self.results.bind("<Return>", self.open_result)
         self.status = ttk.Label(frm, text="")
         self.status.pack(anchor="w")
+        app._center_popup(self)
         self.lift()
 
     def run_search(self):
@@ -1496,6 +1504,7 @@ class PythonPackagesDialog(tk.Toplevel):
 
         self.status = tk.StringVar(value="Preparando Python del proyecto…")
         ttk.Label(frame, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+        app._center_popup(self)
         self.refresh()
 
     def _set_busy(self, busy: bool, message: str):
@@ -1722,6 +1731,50 @@ class TurboPyApp:
         y = max(0, (screen_height - height) // 2)
         self.root.geometry(f"{width}x{height}+{x}+{y}")
 
+    def _center_popup(self, window: tk.Toplevel):
+        """Centra una ventana emergente respecto al formulario principal."""
+        window.transient(self.root)
+        window.lift(self.root)
+        self.root.update_idletasks()
+        window.update_idletasks()
+
+        width = window.winfo_reqwidth()
+        height = window.winfo_reqheight()
+        x = self.root.winfo_rootx() + (self.root.winfo_width() - width) // 2
+        y = self.root.winfo_rooty() + (self.root.winfo_height() - height) // 2
+        screen_width = window.winfo_screenwidth()
+        screen_height = window.winfo_screenheight()
+        x = max(0, min(x, screen_width - width))
+        y = max(0, min(y, screen_height - height))
+        window.geometry(f"+{x}+{y}")
+
+        def position_mapped_popup(event=None):
+            if (event is not None and event.widget is not window) or not window.winfo_exists():
+                return
+            if not window.winfo_ismapped():
+                return
+            self.root.update_idletasks()
+            window.update_idletasks()
+            width = window.winfo_width()
+            height = window.winfo_height()
+            target_x = self.root.winfo_rootx() + self.root.winfo_width() // 2
+            target_y = self.root.winfo_rooty() + self.root.winfo_height() // 2
+            x = window.winfo_x() + target_x - (window.winfo_rootx() + width // 2)
+            y = window.winfo_y() + target_y - (window.winfo_rooty() + height // 2)
+            x = max(0, min(x, screen_width - width))
+            y = max(0, min(y, screen_height - height))
+            window.geometry(f"+{x}+{y}")
+
+        def on_popup_mapped(event):
+            if event.widget is window:
+                window.unbind("<Map>", map_binding)
+                window.after(50, position_mapped_popup)
+
+        map_binding = window.bind("<Map>", on_popup_mapped, add="+")
+        if window.winfo_ismapped():
+            window.unbind("<Map>", map_binding)
+            window.after(50, position_mapped_popup)
+
     def _bind_shortcuts(self):
         b = self.root.bind
         b("<Control-n>", lambda e: self.new_file())
@@ -1746,7 +1799,8 @@ class TurboPyApp:
     def open_file_dialog(self):
         path = filedialog.askopenfilename(
             filetypes=[("Python", "*.py *.pyw *.pyi"),
-                       ("Texto", "*.txt *.md"), ("Todos", "*.*")])
+                       ("Texto", "*.txt *.md"), ("Todos", "*.*")],
+            parent=self.root)
         if path:
             self.open_file(path)
 
@@ -1759,14 +1813,15 @@ class TurboPyApp:
         return text
 
     def open_folder_dialog(self):
-        path = filedialog.askdirectory()
+        path = filedialog.askdirectory(parent=self.root)
         if path:
             self.open_project(path)
 
     def open_project(self, path: str):
         path = os.path.abspath(path)
         if not os.path.isdir(path):
-            messagebox.showerror(APP_NAME, "La carpeta no existe.")
+            messagebox.showerror(APP_NAME, "La carpeta no existe.",
+                                 parent=self.root)
             return
         self.project_path = path
         self.refresh_analysis()
@@ -1801,7 +1856,8 @@ class TurboPyApp:
     def _require_project(self) -> bool:
         if self.project_path:
             return True
-        messagebox.showinfo(APP_NAME, "Abre una carpeta de proyecto primero.")
+        messagebox.showinfo(APP_NAME, "Abre una carpeta de proyecto primero.",
+                            parent=self.root)
         return False
 
     def manage_python_packages(self):
@@ -1819,7 +1875,8 @@ class TurboPyApp:
             script = None
         if script and editor._dirty:
             if not messagebox.askyesno(
-                    APP_NAME, "El fichero activo tiene cambios sin guardar. ¿Guardarlo antes de ejecutar?"):
+                    APP_NAME, "El fichero activo tiene cambios sin guardar. ¿Guardarlo antes de ejecutar?",
+                    parent=self.root):
                 return
             if self.save_file(editor) is None:
                 return
@@ -1841,16 +1898,19 @@ class TurboPyApp:
                 title="Seleccionar programa Python del proyecto",
                 initialdir=project,
                 filetypes=[("Python", "*.py"), ("Todos", "*.*")],
+                parent=self.root,
             )
             if not script:
                 return
             try:
                 if os.path.commonpath((os.path.abspath(project),
                                        os.path.abspath(script))) != os.path.abspath(project):
-                    messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.")
+                    messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.",
+                                         parent=self.root)
                     return
             except ValueError:
-                messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.")
+                messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.",
+                                     parent=self.root)
                 return
 
         output = tk.Toplevel(self.root)
@@ -1875,6 +1935,7 @@ class TurboPyApp:
         stop_button.pack(side="left", padx=(6, 0))
         status = tk.StringVar(value="Preparando el Python independiente…")
         ttk.Label(output, textvariable=status, anchor="w", padding=(8, 4)).pack(fill="x")
+        self._center_popup(output)
         state = {"process": None, "events": queue.Queue()}
 
         def append_output(content: str):
@@ -2073,6 +2134,7 @@ class TurboPyApp:
 
         ttk.Button(frm, text="Ir", command=go).pack(side="left")
         entry.bind("<Return>", go)
+        self._center_popup(dlg)
 
     # -- zoom -------------------------------------------------------------------
     def zoom(self, direction: int):
@@ -2147,7 +2209,8 @@ class TurboPyApp:
             if text._dirty:
                 name = self.editor._tab_name(text) or "sin título"
                 answer = messagebox.askyesnocancel(
-                    APP_NAME, f"¿Guardar cambios de {name}?")
+                    APP_NAME, f"¿Guardar cambios de {name}?",
+                    parent=self.root)
                 if answer is None:
                     return
                 if answer:
@@ -2203,13 +2266,15 @@ class TurboPyApp:
 
     def load_plugin_dialog(self):
         path = filedialog.askopenfilename(
-            filetypes=[("Plugin Python", "*.py"), ("Todos", "*.*")])
+            filetypes=[("Plugin Python", "*.py"), ("Todos", "*.*")],
+            parent=self.root)
         if not path:
             return
         info = self.plugin_manager.load_file(path)
         self._register_plugin_ui(info)
         if info.error:
-            messagebox.showerror(APP_NAME, f"Error al cargar el plugin:\n{info.error}")
+            messagebox.showerror(APP_NAME, f"Error al cargar el plugin:\n{info.error}",
+                                 parent=self.root)
         else:
             self.log_status(f"Plugin cargado: {info.name}")
 
@@ -2217,7 +2282,7 @@ class TurboPyApp:
         return info
 
     def show_info(self, title: str, message: str):
-        messagebox.showinfo(title, message)
+        messagebox.showinfo(title, message, parent=self.root)
 
     def about(self):
         plugins = ", ".join(self.plugin_manager.plugins) or "ninguno"
@@ -2225,7 +2290,7 @@ class TurboPyApp:
             f"Acerca de {APP_NAME}",
             f"{APP_NAME} {APP_VERSION}\n\n"
             "Editor de desarrollo para Python con analizador de código y plugins.\n\n"
-            f"Plugins cargados: {plugins}")
+            f"Plugins cargados: {plugins}", parent=self.root)
 
     # -- API pública usada por plugins --------------------------------------------
     def get_editor_text(self) -> str:
