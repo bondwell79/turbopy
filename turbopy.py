@@ -508,7 +508,8 @@ class NotebookEditor(ttk.Frame):
         xscroll.grid(row=1, column=0, sticky="ew")
         page.rowconfigure(0, weight=1)
         page.columnconfigure(0, weight=1)
-        self.nb.add(page, text=f"Conexiones: {title}  x")
+        short_title = self._short_tab_name(title, limit=18)
+        self.nb.add(page, text=f"Conexiones: {short_title}  x")
         self.diagram_pages[str(page)] = (page, title)
         self.nb.select(page)
         return canvas
@@ -750,10 +751,23 @@ class NotebookEditor(ttk.Frame):
         self.current_path = self._path_of(text) if text else None
         self.app.on_tab_changed()
 
+    @staticmethod
+    def _short_tab_name(name: str, limit: int = 24) -> str:
+        if len(name) <= limit:
+            return name
+        stem, extension = os.path.splitext(name)
+        if extension and len(extension) <= 8 and len(extension) + 4 < limit:
+            stem_chars = limit - len(extension) - 3
+            left = (stem_chars + 1) // 2
+            right = stem_chars - left
+            return f"{stem[:left]}...{stem[-right:]}{extension}"
+        return name[:limit - 3] + "..."
+
     def _set_modified_marker(self):
         for path, text in self.pages.items():
-            base = ("Sin título" if path.startswith("<sin título")
-                    else os.path.basename(path))
+            base = self._short_tab_name(
+                "Sin título" if path.startswith("<sin título")
+                else os.path.basename(path))
             marker = " ●" if text._dirty else ""
             try:
                 self.nb.tab(text.master, text=f"{base}{marker}  x")
@@ -761,7 +775,8 @@ class NotebookEditor(ttk.Frame):
                 continue
         for page, title in self.diagram_pages.values():
             try:
-                self.nb.tab(page, text=f"Conexiones: {title}  x")
+                short_title = self._short_tab_name(title, limit=18)
+                self.nb.tab(page, text=f"Conexiones: {short_title}  x")
             except tk.TclError:
                 continue
 
