@@ -51,6 +51,9 @@ class FunctionInfo:
     lineno: int = 0
     end_lineno: int = 0
     args: List[str] = field(default_factory=list)
+    parameter_types: Dict[str, str] = field(default_factory=dict)
+    return_type: str = "desconocido"
+    anomalies: List[str] = field(default_factory=list)
     docstring: str = ""
     returns: bool = False
     complexity: int = 0          # nº aproximado de decisiones/bucles
@@ -186,6 +189,143 @@ def _arg_string(a: ast.arg) -> str:
     return a.arg + suffix
 
 
+def _annotation_type_names(node: ast.AST) -> Set[str]:
+    if isinstance(node, ast.Constant):
+        if isinstance(node.value, str):
+            try:
+                return _annotation_type_names(ast.parse(node.value, mode="eval").body)
+            except SyntaxError:
+                return set()
+        return {"NoneType"} if node.value is None else set()
+    if isinstance(node, ast.Name):
+        name = {"None": "NoneType", "List": "list", "Dict": "dict",
+                "Set": "set", "Tuple": "tuple"}.get(node.id, node.id)
+        return {name}
+    if isinstance(node, ast.Attribute):
+        name = {"List": "list", "Dict": "dict", "Set": "set",
+                "Tuple": "tuple"}.get(node.attr, node.attr)
+        return {name}
+    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
+        return _annotation_type_names(node.left) | _annotation_type_names(node.right)
+    if isinstance(node, ast.Subscript):
+        base = _annotation_type_names(node.value)
+        if "Optional" in base:
+            return _annotation_type_names(node.slice) | {"NoneType"}
+        if "Union" in base:
+            return _annotation_type_names(node.slice)
+        return base
+    if isinstance(node, (ast.Tuple, ast.List)):
+        names: Set[str] = set()
+        for item in node.elts:
+            names.update(_annotation_type_names(item))
+        return names
+    return set()
+
+
+def _infer_expr_type(node: Optional[ast.AST]) -> str:
+    if node is None:
+        return "desconocido"
+    if isinstance(node, ast.Constant):
+        if node.value is None:
+            return "NoneType"
+        if isinstance(node.value, bool):
+            return "bool"
+        if isinstance(node.value, (int, float, complex, str, bytes)):
+            return type(node.value).__name__
+    if isinstance(node, (ast.List, ast.ListComp)):
+        return "list"
+    if isinstance(node, (ast.Tuple, ast.GeneratorExp)):
+        return "tuple" if isinstance(node, ast.Tuple) else "generator"
+    if isinstance(node, (ast.Set, ast.SetComp)):
+        return "set"
+    if isinstance(node, (ast.Dict, ast.DictComp)):
+        return "dict"
+    if isinstance(node, (ast.JoinedStr, ast.FormattedValue)):
+        return "str"
+    if isinstance(node, (ast.Compare, ast.BoolOp)):
+        return "bool"
+    if isinstance(node, ast.UnaryOp):
+        return "bool" if isinstance(node.op, ast.Not) else _infer_expr_type(node.operand)
+    if isinstance(node, ast.IfExp):
+        left, right = _infer_expr_type(node.body), _infer_expr_type(node.orelse)
+        return left if left == right else " | ".join(dict.fromkeys((left, right)))
+    if isinstance(node, ast.BinOp):
+        left, right = _infer_expr_type(node.left), _infer_expr_type(node.right)
+        numeric = {"int", "float", "complex"}
+        if left in numeric and right in numeric:
+            return max((left, right), key=("int", "float", "complex").index)
+        if left == right:
+            return left
+    if isinstance(node, ast.Call):
+        name = _dotted_name(node.func).split(".")[-1]
+        if name in {"bool", "bytes", "complex", "dict", "float", "int",
+                    "list", "set", "str", "tuple"}:
+            return name
+    if isinstance(node, ast.Await):
+        return _infer_expr_type(node.value)
+    return "desconocido"
+
+
+def _function_scope_nodes(node: ast.AST):
+    """Recorre el cuerpo sin entrar en funciones o clases anidadas."""
+    stack = list(reversed(getattr(node, "body", [])))
+    while stack:
+        current = stack.pop()
+        yield current
+        if isinstance(current, (ast.FunctionDef, ast.AsyncFunctionDef,
+                                ast.ClassDef, ast.Lambda)):
+            continue
+        stack.extend(reversed(list(ast.iter_child_nodes(current))))
+
+
+def _annotation_accepts(annotation: ast.AST, actual_type: str) -> bool:
+    allowed = _annotation_type_names(annotation)
+    if not allowed or "Any" in allowed or actual_type == "desconocido":
+        return True
+    actual_types = {part.strip() for part in actual_type.split("|")}
+    return all(actual in allowed or (actual == "int" and "float" in allowed)
+               for actual in actual_types)
+
+
+def _populate_function_contract(node: ast.AST, info: FunctionInfo):
+    arguments = node.args
+    positional = list(getattr(arguments, "posonlyargs", [])) + list(arguments.args)
+    positional_defaults = ([None] * (len(positional) - len(arguments.defaults))
+                           + list(arguments.defaults))
+    parameters = list(zip(positional, positional_defaults))
+    parameters.extend((arg, None) for arg in (arguments.vararg, arguments.kwarg)
+                      if arg is not None)
+    parameters.extend(zip(arguments.kwonlyargs, arguments.kw_defaults))
+
+    for arg, default in parameters:
+        annotation = arg.annotation
+        inferred_default = _infer_expr_type(default) if default is not None else "desconocido"
+        info.parameter_types[arg.arg] = (
+            ast.unparse(annotation) if annotation is not None else inferred_default)
+        if (annotation is not None and default is not None
+                and inferred_default != "desconocido"
+                and not _annotation_accepts(annotation, inferred_default)):
+            info.anomalies.append(
+                f"Parámetro «{arg.arg}»: valor por defecto de tipo "
+                f"{inferred_default}, incompatible con {ast.unparse(annotation)}.")
+
+    returns = [sub for sub in _function_scope_nodes(node)
+               if isinstance(sub, ast.Return)]
+    returned_types = [(_infer_expr_type(ret.value) if ret.value is not None
+                       else "NoneType") for ret in returns]
+    inferred_return = " | ".join(dict.fromkeys(returned_types)) or "NoneType"
+    info.return_type = (ast.unparse(node.returns) if node.returns is not None
+                        else inferred_return)
+
+    if node.returns is not None:
+        expected = ast.unparse(node.returns)
+        for ret, actual in zip(returns, returned_types):
+            if not _annotation_accepts(node.returns, actual):
+                info.anomalies.append(
+                    f"Línea {ret.lineno}: devuelve {actual}, incompatible "
+                    f"con la anotación {expected}.")
+
+
 def _complexity(fn: ast.AST) -> int:
     """Heurística: decisiones + bucles + operadores booleanos + comprensiones."""
     n = 0
@@ -277,6 +417,7 @@ def _build_function_info(node, filename: str, kind: str,
     doc = ast.get_docstring(node)
     if doc:
         fi.docstring = doc.strip()
+    _populate_function_contract(node, fi)
 
     # Recorrer el cuerpo
     calls: List[str] = []
@@ -389,6 +530,10 @@ def analyze_project(root: str) -> ProjectAnalysis:
             rel = os.path.relpath(path, pa.root)
             fa = analyze_file(path)
             fa.relpath = rel
+            for cls in fa.classes:
+                cls.filename = rel
+            for fn in fa.functions:
+                fn.filename = rel
             if fa.error:
                 pa.errors.append(f"{rel}: {fa.error}")
             pa.files.append(fa)

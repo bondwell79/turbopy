@@ -27,6 +27,7 @@ import json
 import os
 import re
 import sys
+import textwrap
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -142,6 +143,7 @@ class PythonText(tk.Text):
         self._updating = False
 
         self.tag_configure("sel", background="#add6ff")
+        self.tag_configure("code-jump", background="#fff0a8")
         named = self._fonts
         for name, (color, extra) in STYLE_COLORS.items():
             cfg = {"foreground": color}
@@ -178,6 +180,18 @@ class PythonText(tk.Text):
         for font in self._fonts.values():
             font.configure(size=size)
         self._refresh_line_numbers()
+
+    def highlight_range(self, start_line: int, end_line: int):
+        """Resalta un bloque y lleva el cursor a su primera línea."""
+        start_line = max(1, start_line)
+        end_line = max(start_line, end_line)
+        self.tag_remove("code-jump", "1.0", "end")
+        self.tag_add("code-jump", f"{start_line}.0",
+                     f"{end_line}.0 lineend +1c")
+        self.tag_raise("code-jump")
+        self.mark_set("insert", f"{start_line}.0")
+        self.see(f"{start_line}.0")
+        self.focus_set()
 
     # -- números de línea ---------------------------------------------------
     @staticmethod
@@ -329,7 +343,19 @@ class NotebookEditor(ttk.Frame):
         self.nb = ttk.Notebook(self)
         self.nb.pack(fill="both", expand=True)
         self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
+        self.nb.bind("<Button-1>", self._on_tab_click, add="+")
+        self.nb.bind("<Button-3>", self._on_tab_context_menu)
         self.pages: dict[str, PythonText] = {}   # ruta -> widget
+        self.diagram_pages: dict[str, tuple[ttk.Frame, str]] = {}
+        self._context_tab: str | None = None
+        self._tab_context_menu = tk.Menu(self, tearoff=0)
+        self._tab_context_menu.add_command(
+            label="Cerrar pestaña", command=self._close_context_tab)
+        self._tab_context_menu.add_command(
+            label="Guardar", command=self._save_context_tab)
+        self._tab_context_menu.add_separator()
+        self._tab_context_menu.add_command(
+            label="Cerrar submenú", command=self._tab_context_menu.unpost)
         self.current_path: str | None = None
         self._last_index: int | None = None      # índice de la última pestaña
         self._welcome = self._build_welcome()
@@ -411,14 +437,43 @@ class NotebookEditor(ttk.Frame):
         self._set_modified_marker()
         return text
 
+    def jump_to(self, path: str, start_line: int, end_line: int):
+        text = self.open_file(path)
+        self.nb.select(text.master)
+        text.highlight_range(start_line, end_line)
+        self.app.update_cursor_position()
+        return text
+
+    def open_diagram(self, title: str) -> tk.Canvas:
+        page = ttk.Frame(self.nb)
+        canvas = tk.Canvas(page, background="#f7f8fa", highlightthickness=0)
+        xscroll = ttk.Scrollbar(page, orient="horizontal", command=canvas.xview)
+        yscroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
+        canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
+        canvas.grid(row=0, column=0, sticky="nsew")
+        yscroll.grid(row=0, column=1, sticky="ns")
+        xscroll.grid(row=1, column=0, sticky="ew")
+        page.rowconfigure(0, weight=1)
+        page.columnconfigure(0, weight=1)
+        self.nb.add(page, text=f"Conexiones: {title}  x")
+        self.diagram_pages[str(page)] = (page, title)
+        self.nb.select(page)
+        return canvas
+
     def new_file(self) -> PythonText:
         page = ttk.Frame(self.nb)
         text = PythonText(page, self.app)
-        self.pages["<sin título>"] = text
+        key = "<sin título>"
+        suffix = 2
+        while key in self.pages:
+            key = f"<sin título {suffix}>"
+            suffix += 1
+        self.pages[key] = text
         self.nb.add(page, text="Sin título")
         self.nb.select(page)
         self._sync_selection()
         text.xview_moveto(0.0)
+        self._set_modified_marker()
         return text
 
     def current(self) -> PythonText | None:
@@ -439,15 +494,32 @@ class NotebookEditor(ttk.Frame):
 
     def _tab_name(self, widget: PythonText) -> str:
         """Nombre de la pestaña asociada a un editor (robusto entre versiones)."""
+        path = self._path_of(widget)
+        if path is not None:
+            return ("Sin título" if path.startswith("<sin título")
+                    else os.path.basename(path))
         try:
-            return self.nb.tab(widget.master, "text") or ""
+            return (self.nb.tab(widget.master, "text") or "").removesuffix("  x")
         except tk.TclError:
             return ""
 
     def close_current(self):
-        widget = self.current()
+        selected = self.nb.select()
+        if selected:
+            self.close_tab(selected)
+
+    def close_tab(self, tab_id: str):
+        diagram = self.diagram_pages.pop(tab_id, None)
+        if diagram:
+            page, _ = diagram
+            self.nb.forget(page)
+            page.destroy()
+            self._after_tab_closed()
+            return
+        widget = self._text_for_tab(tab_id)
         if widget is None:
             return
+        self.nb.select(widget.master)
         name = self._tab_name(widget)
         if widget.edit_modified():
             answer = messagebox.askyesnocancel(
@@ -455,17 +527,94 @@ class NotebookEditor(ttk.Frame):
             if answer is None:
                 return
             if answer:
-                self.app.save_file(widget)
+                widget = self.save(widget)
+                if widget is None:
+                    return
         page = widget.master
         for path, text in list(self.pages.items()):
             if text is widget:
                 del self.pages[path]
         self.nb.forget(page)
         page.destroy()
+        self._after_tab_closed()
+
+    def _after_tab_closed(self):
+        self._last_index = None
         self._sync_selection()
-        if not self.pages:
+        if (not self.pages and not self.diagram_pages
+                and not self._welcome.winfo_exists()):
             self._welcome = self._build_welcome()
         self._set_modified_marker()
+        self.app._set_window_title()
+
+    def _text_for_tab(self, tab_id: str) -> PythonText | None:
+        return next((text for text in self.pages.values()
+                     if str(text.master) == tab_id), None)
+
+    def _tab_at(self, x: int, y: int) -> int | None:
+        try:
+            if not self.nb.identify(x, y):
+                return None
+            return int(self.nb.index(f"@{x},{y}"))
+        except (tk.TclError, ValueError):
+            return None
+
+    def _tab_bounds(self, x: int, y: int):
+        index = self._tab_at(x, y)
+        if index is None:
+            return None
+        left, right = x, x
+        while left > 0 and self._tab_at(left - 1, y) == index:
+            left -= 1
+        while (right + 1 < self.nb.winfo_width()
+               and self._tab_at(right + 1, y) == index):
+            right += 1
+        return index, left, right
+
+    def _on_tab_click(self, event):
+        bounds = self._tab_bounds(event.x, event.y)
+        if bounds is None:
+            return
+        index, _, right = bounds
+        tab_id = self.nb.tabs()[index]
+        if (event.x >= right - 21
+                and (self._text_for_tab(tab_id) is not None
+                     or tab_id in self.diagram_pages)):
+            self.close_tab(tab_id)
+            return "break"
+
+    def _on_tab_context_menu(self, event):
+        bounds = self._tab_bounds(event.x, event.y)
+        if bounds is None:
+            return "break"
+        index, _, _ = bounds
+        tab_id = self.nb.tabs()[index]
+        self._context_tab = tab_id
+        self.nb.select(tab_id)
+        closable = (self._text_for_tab(tab_id) is not None
+                    or tab_id in self.diagram_pages)
+        self._tab_context_menu.entryconfigure(
+            0, state="normal" if closable else "disabled")
+        self._tab_context_menu.entryconfigure(
+            1, state="normal" if self._text_for_tab(tab_id) is not None
+            else "disabled")
+        try:
+            self._tab_context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._tab_context_menu.grab_release()
+        return "break"
+
+    def _close_context_tab(self):
+        if self._context_tab:
+            self.close_tab(self._context_tab)
+
+    def _save_context_tab(self):
+        if not self._context_tab:
+            return
+        widget = self._text_for_tab(self._context_tab)
+        if widget is not None:
+            self.nb.select(widget.master)
+            self.save(widget)
 
     def close_all(self):
         for text in list(self.pages.values()):
@@ -554,10 +703,16 @@ class NotebookEditor(ttk.Frame):
 
     def _set_modified_marker(self):
         for path, text in self.pages.items():
-            base = os.path.basename(path) if path != "<sin título>" else "Sin título"
+            base = ("Sin título" if path.startswith("<sin título")
+                    else os.path.basename(path))
             marker = " ●" if text.edit_modified() else ""
             try:
-                self.nb.tab(text.master, text=base + marker)
+                self.nb.tab(text.master, text=f"{base}{marker}  x")
+            except tk.TclError:
+                continue
+        for page, title in self.diagram_pages.values():
+            try:
+                self.nb.tab(page, text=f"Conexiones: {title}  x")
             except tk.TclError:
                 continue
 
@@ -592,6 +747,20 @@ class AnalysisPanel(ttk.Frame):
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Button-3>", self._on_context_menu)
+        self._context_item: str | None = None
+        self._context_menu = tk.Menu(self, tearoff=0)
+        self._context_menu.add_command(
+            label="Saltar al código", command=self._jump_context_item)
+        self._context_menu.add_command(
+            label="Dibujar conexiones", command=self._draw_context_item)
+        self._context_menu.add_separator()
+        self._context_menu.add_command(
+            label="Desplegar todas las ramas",
+            command=self._expand_all_branches)
+        self._context_menu.add_separator()
+        self._context_menu.add_command(
+            label="Cerrar", command=self._context_menu.unpost)
         paned.add(tree_frame, weight=3)
 
         # -- detalle de la función --
@@ -674,6 +843,213 @@ class AnalysisPanel(ttk.Frame):
         self.detail.configure(state="disabled")
 
     # -- selección ------------------------------------------------------------
+    def _expand_all_branches(self):
+        pending = list(self.tree.get_children(""))
+        while pending:
+            item = pending.pop()
+            children = self.tree.get_children(item)
+            if children:
+                self.tree.item(item, open=True)
+                pending.extend(children)
+
+    def _on_context_menu(self, event):
+        item = self.tree.identify_row(event.y)
+        if not item or item not in self._nodes:
+            return "break"
+        self._context_item = item
+        self.tree.focus(item)
+        self.tree.selection_set(item)
+        kind = self._nodes[item][0]
+        self._context_menu.entryconfigure(
+            0, state="normal" if kind in {"file", "class", "function", "block"}
+            else "disabled")
+        self._context_menu.entryconfigure(
+            1, state="normal" if kind in {"function", "block"} else "disabled")
+        try:
+            self._context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._context_menu.grab_release()
+        return "break"
+
+    def _jump_context_item(self):
+        if self._context_item not in self._nodes:
+            return
+        node = self._nodes[self._context_item]
+        kind = node[0]
+        if kind == "file":
+            relpath, start, end = node[1], 1, 1
+        elif kind == "function":
+            fn = node[1]
+            relpath, start, end = fn.filename, fn.lineno, fn.end_lineno
+        elif kind == "block":
+            relpath, start = node[1], node[2]
+            fa = self._find_file(relpath)
+            block = next((f for f in fa.blocks if f.lineno == start), None) if fa else None
+            end = block.end_lineno if block else start
+        elif kind == "class":
+            relpath, class_name = node[1], node[2]
+            fa = self._find_file(relpath)
+            cls = next((c for c in fa.classes if c.name == class_name), None) if fa else None
+            if cls is None:
+                return
+            start, end = cls.lineno, cls.end_lineno
+        else:
+            return
+        self.app.editor.jump_to(
+            os.path.join(self.app.project_path, relpath), start, end)
+
+    def _draw_context_item(self):
+        if self._context_item not in self._nodes:
+            return
+        node = self._nodes[self._context_item]
+        if node[0] == "function":
+            target = node[1]
+        elif node[0] == "block":
+            fa = self._find_file(node[1])
+            target = next((f for f in fa.blocks if f.lineno == node[2]), None) if fa else None
+        else:
+            return
+        if target is not None:
+            self._show_connections(target)
+
+    def _show_connections(self, target: analyzer.FunctionInfo):
+        pa = self.project_analysis
+        if pa is None:
+            return
+        functions = [fn for fa in pa.files for fn in fa.definitions]
+        target_names = {target.name, target.qualified_name}
+
+        def matches(call: str) -> bool:
+            return call in target_names or call.rsplit(".", 1)[-1] == target.name
+
+        callers = [fn for fn in functions
+                   if any(matches(call) for call in fn.calls)]
+        callees = [fn for fn in functions if fn is not target
+                   and any(matches(call) for call in target.calls)]
+        canvas = self.app.editor.open_diagram(target.qualified_name)
+        self._draw_connections_canvas(canvas, target, callers, callees)
+
+    def _draw_connections_canvas(self, canvas, target, callers, callees):
+        width = 1040
+        box_width = 280
+        positions = {}
+
+        def add_box(key, x, y, title, body, fill, outline="#65758b",
+                    text_color="#202938"):
+            lines = []
+            for line in (title, *body):
+                lines.extend(textwrap.wrap(
+                    str(line), width=34, break_long_words=True,
+                    break_on_hyphens=False) or [""])
+            height = max(76, 28 + 20 * len(lines))
+            positions[key] = (x, y, box_width, height)
+            canvas.create_rectangle(
+                x, y, x + box_width, y + height, fill=fill,
+                outline=outline, width=2, tags=("diagram-node",))
+            canvas.create_text(
+                x + box_width / 2, y + height / 2,
+                text="\n".join(lines), width=box_width - 24,
+                justify="center", fill=text_color,
+                font=("Segoe UI", 10), tags=("diagram-node",))
+            return height
+
+        canvas.create_text(
+            32, 18,
+            text="Relaciones estáticas por llamadas; tipos según anotaciones y valores literales",
+            anchor="nw", fill="#46556a", font=("Segoe UI", 10, "italic"))
+        top_y = 52
+        params = [f"{name}: {type_name}"
+                  for name, type_name in target.parameter_types.items()]
+        if not params:
+            params = ["(sin parámetros detectados)"]
+        input_height = add_box("input", 24, top_y, "ENTRADAS", params,
+                               "#e8f3ff", "#5c8db8")
+        signature = target.signature
+        function_height = add_box(
+            "target", 380, top_y, "FUNCIÓN OBJETIVO",
+            [signature, f"{target.filename}:{target.lineno}"],
+            "#fff3d6", "#bd8a29")
+        return_height = add_box(
+            "return", 736, top_y, "RETORNO", [target.return_type],
+            "#eaf6eb", "#5b9860")
+
+        def connect(source, destination, color="#526579"):
+            sx, sy, sw, sh = positions[source]
+            dx, dy, _, dh = positions[destination]
+            canvas.create_line(
+                sx + sw, sy + sh / 2, dx, dy + dh / 2,
+                fill=color, width=2, arrow=tk.LAST)
+
+        connect("input", "target")
+        connect("target", "return")
+        canvas.create_text(340, top_y + max(input_height, function_height) / 2,
+                           text="pasa", fill="#526579", font=("Segoe UI", 9))
+        canvas.create_text(704, top_y + max(return_height, function_height) / 2,
+                           text="devuelve", fill="#526579", font=("Segoe UI", 9))
+
+        relations_y = top_y + max(input_height, function_height, return_height) + 82
+        canvas.create_text(24, relations_y - 26, text="LLAMADA DESDE",
+                           anchor="nw", fill="#46556a",
+                           font=("Segoe UI", 10, "bold"))
+        canvas.create_text(736, relations_y - 26, text="LLAMA A",
+                           anchor="nw", fill="#46556a",
+                           font=("Segoe UI", 10, "bold"))
+
+        def relation_body(fn):
+            args = ", ".join(
+                f"{name}: {type_name}"
+                for name, type_name in fn.parameter_types.items()) or "sin parámetros"
+            return [f"{fn.qualified_name}({args})",
+                    f"retorno: {fn.return_type}",
+                    f"{fn.filename}:{fn.lineno}"]
+
+        relation_bottom = relations_y
+        caller_y = relations_y
+        for index, fn in enumerate(callers):
+            y = caller_y
+            key = f"caller-{index}"
+            height = add_box(key, 24, y, "LLAMADOR", relation_body(fn),
+                             "#f0edff", "#8474b8")
+            sx, sy, sw, sh = positions[key]
+            tx, ty, _, th = positions["target"]
+            canvas.create_line(sx + sw, sy + sh / 2, tx, ty + th / 2,
+                               fill="#8474b8", width=2, arrow=tk.LAST)
+            caller_y += height + 28
+            relation_bottom = max(relation_bottom, y + height)
+        callee_y = relations_y
+        for index, fn in enumerate(callees):
+            y = callee_y
+            key = f"callee-{index}"
+            height = add_box(key, 736, y, "DEPENDENCIA", relation_body(fn),
+                             "#e9f5f2", "#539484")
+            sx, sy, sw, sh = positions["target"]
+            dx, dy, _, dh = positions[key]
+            canvas.create_line(sx + sw, sy + sh / 2, dx, dy + dh / 2,
+                               fill="#539484", width=2, arrow=tk.LAST)
+            callee_y += height + 28
+            relation_bottom = max(relation_bottom, y + height)
+
+        if not callers:
+            height = add_box("no-callers", 24, relations_y, "LLAMADORES",
+                             ["No detectados"], "#f4f4f4")
+            relation_bottom = max(relation_bottom, relations_y + height)
+        if not callees:
+            height = add_box("no-callees", 736, relations_y, "DEPENDENCIAS",
+                             ["No detectadas"], "#f4f4f4")
+            relation_bottom = max(relation_bottom, relations_y + height)
+
+        anomaly_y = relation_bottom + 48
+        anomaly_body = target.anomalies or [
+            "No se detectaron incompatibilidades estáticas claras."]
+        add_box("anomalies", 24, anomaly_y, "ANOMALÍAS / VALIDACIÓN",
+                anomaly_body,
+                "#ffe8e8" if target.anomalies else "#edf6ed",
+                "#c43d3d" if target.anomalies else "#5b9860",
+                "#a52020" if target.anomalies else "#285c32")
+        canvas.tag_lower("all")
+        canvas.tag_raise("diagram-node")
+        canvas.configure(scrollregion=(0, 0, width, anomaly_y + 100))
+
     def _on_select(self, event=None):
         item = self.tree.focus()
         if not item or item not in self._nodes:
@@ -1035,6 +1411,7 @@ class TurboPyApp:
         root.bind_all("<Control-equal>", lambda e: self.zoom(1))
         root.bind_all("<Control-minus>", lambda e: self.zoom(-1))
         root.bind_all("<Control-0>", lambda e: self.zoom(0))
+        self._center_window()
 
     # -- configuración visual --------------------------------------------------
     def _configure_styles(self):
@@ -1125,19 +1502,6 @@ class TurboPyApp:
         menubar.add_cascade(label="Ayuda", menu=help_menu)
         self.root.configure(menu=menubar)
 
-        # barra de herramientas
-        toolbar = ttk.Frame(self.root, padding=(4, 2))
-        toolbar.pack(side="top", fill="x")
-        for text, cmd in (("Nueva pestaña", self.new_file),
-                          ("Abrir", self.open_file_dialog),
-                          ("Abrir carpeta", self.open_folder_dialog),
-                          ("Guardar", self.save_file),
-                          ("Buscar", self.search_dialog),
-                          ("Reemplazar", self.replace_dialog),
-                          ("Ir a línea", self.go_to_line_dialog),
-                          ("Analizar", self.refresh_analysis)):
-            ttk.Button(toolbar, text=text, command=cmd).pack(side="left", padx=2)
-
         # área principal con panel lateral
         self.main_area = ttk.Frame(self.root)
         self.main_area.pack(fill="both", expand=True)
@@ -1158,6 +1522,19 @@ class TurboPyApp:
         ttk.Label(status, textvariable=self.position_var,
                   style="Status.TLabel").pack(side="right")
         self._bind_shortcuts()
+
+    def _center_window(self):
+        self.root.update_idletasks()
+        screen_width = self.root.winfo_screenwidth()
+        screen_height = self.root.winfo_screenheight()
+        min_width = min(800, screen_width)
+        min_height = min(500, screen_height)
+        width = min(max(self.root.winfo_width(), min_width), screen_width)
+        height = min(max(self.root.winfo_height(), min_height), screen_height)
+        self.root.minsize(min_width, min_height)
+        x = max(0, (screen_width - width) // 2)
+        y = max(0, (screen_height - height) // 2)
+        self.root.geometry(f"{width}x{height}+{x}+{y}")
 
     def _bind_shortcuts(self):
         b = self.root.bind
@@ -1374,7 +1751,8 @@ class TurboPyApp:
         if ed is not None:
             for path, text in self.editor.pages.items():
                 if text is ed:
-                    name = os.path.basename(path) if path != "<sin título>" else "Sin título"
+                    name = ("Sin título" if path.startswith("<sin título")
+                            else os.path.basename(path))
         title = APP_NAME
         if name:
             title = f"{name}{' ●' if ed and ed.edit_modified() else ''} — {APP_NAME}"
