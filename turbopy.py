@@ -1053,7 +1053,9 @@ class AnalysisPanel(ttk.Frame):
         pa = self.project_analysis
         if pa is None:
             return
+        backward_depth = forward_depth = 5
         functions = [fn for fa in pa.files for fn in fa.definitions]
+        functions.extend(fn for fa in pa.files for fn in fa.blocks)
 
         def resolve_call(call: str, caller: analyzer.FunctionInfo):
             """Resuelve solo nombres que apuntan sin ambigüedad a código del proyecto."""
@@ -1092,27 +1094,61 @@ class AnalysisPanel(ttk.Frame):
                     return named[0]
             return None
 
-        callers_by_id = {
-            id(fn): fn for fn in functions
-            if any(resolve_call(call, fn) is target for call in fn.calls)
-        }
-        callers = list(callers_by_id.values())
-        callees_by_id = {}
-        for call in target.calls:
-            resolved = resolve_call(call, target)
-            if resolved is not None:
-                callees_by_id[id(resolved)] = resolved
-        callees = list(callees_by_id.values())
-        canvas = self.app.editor.open_diagram(target.qualified_name)
-        self._draw_connections_canvas(canvas, target, callers, callees)
+        outgoing = {id(fn): [] for fn in functions}
+        incoming = {id(fn): [] for fn in functions}
+        function_by_id = {id(fn): fn for fn in functions}
+        for caller in functions:
+            sites = caller.call_sites or [
+                analyzer.CallSite(name=call) for call in caller.calls]
+            for site in sites:
+                resolved = resolve_call(site.name, caller)
+                if resolved is None:
+                    continue
+                outgoing[id(caller)].append((resolved, site))
+                incoming[id(resolved)].append((caller, site))
 
-    def _draw_connections_canvas(self, canvas, target, callers, callees):
+        layers = {0: [target]}
+        levels = {id(target): 0}
+        edge_contexts = {}
+
+        def expand(direction, max_depth):
+            frontier = [target]
+            for depth in range(max_depth):
+                next_frontier = []
+                for current in frontier:
+                    links = (incoming if direction < 0 else outgoing)[id(current)]
+                    for other, site in links:
+                        source, destination = ((other, current) if direction < 0
+                                               else (current, other))
+                        edge_key = (id(source), id(destination))
+                        edge_contexts.setdefault(edge_key, set()).update(site.context)
+                        if id(other) not in levels:
+                            level = direction * (depth + 1)
+                            levels[id(other)] = level
+                            layers.setdefault(level, []).append(other)
+                            next_frontier.append(other)
+                frontier = next_frontier
+
+        expand(-1, backward_depth)
+        expand(1, forward_depth)
+
+        edges = []
+        for (source_id, destination_id), contexts in edge_contexts.items():
+            context = " · ".join(sorted(contexts))
+            label = "llama a" + (f" · {context}" if context else "")
+            edges.append((function_by_id[source_id], function_by_id[destination_id], label))
+
+        canvas = self.app.editor.open_diagram(target.qualified_name)
+        self._draw_connections_canvas(canvas, target, layers, edges)
+
+    def _draw_connections_canvas(self, canvas, target, layers, edges):
         import tkinter.font as tkfont
 
-        width = 1050
         box_width = 280
         text_width = box_width - 24
-        gap = 26
+        gap = 44
+        column_gap = 180
+        top = 72
         positions = {}
         card_font = tkfont.Font(root=canvas, family="Segoe UI", size=10)
         relation_font = tkfont.Font(root=canvas, family="Segoe UI", size=9)
@@ -1147,14 +1183,18 @@ class AnalysisPanel(ttk.Frame):
         def card_height(fn):
             return max(76, 24 + card_font.metrics("linespace") * len(card_lines(fn)))
 
-        caller_stack = sum(card_height(fn) for fn in callers) + gap * max(0, len(callers) - 1)
-        callee_stack = sum(card_height(fn) for fn in callees) + gap * max(0, len(callees) - 1)
         target_height = card_height(target)
-        target_y = max(76, (max(caller_stack, callee_stack) - target_height) / 2 + 76)
+        stack_heights = {
+            level: sum(card_height(fn) for fn in nodes) + gap * max(0, len(nodes) - 1)
+            for level, nodes in layers.items()
+        }
+        target_y = max(top, (max(stack_heights.values()) - target_height) / 2 + top)
 
-        def add_function(fn, x, y, key, fill, outline):
+        def add_function(fn, x, y, key, level):
             height = card_height(fn)
             tag = f"function-node-{key}"
+            fill, outline = ("#fff3d6", "#bd8a29") if level == 0 else (
+                ("#f0edff", "#8474b8") if level < 0 else ("#e9f5f2", "#539484"))
             canvas.create_rectangle(
                 x, y, x + box_width, y + height, fill=fill,
                 outline=outline, width=2, tags=("diagram-node", tag))
@@ -1174,46 +1214,65 @@ class AnalysisPanel(ttk.Frame):
             canvas.tag_bind(tag, "<Leave>",
                             lambda event: canvas.configure(cursor=""))
 
-        def add_connection(source, destination, label, color):
-            sx, sy, sw, sh = positions[source]
-            dx, dy, _, dh = positions[destination]
-            start = (sx + sw, sy + sh / 2)
-            end = (dx, dy + dh / 2)
-            canvas.create_line(*start, *end, fill=color, width=2, arrow=tk.LAST)
-            label_x = (start[0] + end[0]) / 2
-            label_y = (start[1] + end[1]) / 2
-            label_width = relation_font.measure(label) + 10
-            label_height = relation_font.metrics("linespace") + 4
+        min_level, max_level = min(layers), max(layers)
+        column_x = {level: 24 + (level - min_level) * (box_width + column_gap)
+                    for level in layers}
+        for level, nodes in layers.items():
+            heading = ("Función explorada" if level == 0 else
+                       f"Nivel {level:+d} · " + ("llamadas previas" if level < 0
+                                                 else "llamadas siguientes"))
+            canvas.create_text(
+                column_x[level] + box_width / 2, 30, text=heading,
+                fill="#485568", font=relation_font, tags=("diagram-heading",))
+            current_y = target_y if level == 0 else top
+            for fn in nodes:
+                key = id(fn)
+                add_function(fn, column_x[level], current_y, key, level)
+                current_y += card_height(fn) + gap
+
+        for source, destination, label in edges:
+            sx, sy, sw, sh = positions[id(source)]
+            dx, dy, _, dh = positions[id(destination)]
+            source_x, destination_x = ((sx + sw, dx) if dx >= sx else (sx, dx + sw))
+            source_y, destination_y = sy + sh / 2, dy + dh / 2
+            if source is destination:
+                points = (sx + sw, sy + sh * .35, sx + sw + 34, sy + sh * .35,
+                          sx + sw + 34, sy + sh * .72, sx + sw, sy + sh * .72)
+            else:
+                middle_x = (source_x + destination_x) / 2
+                points = (source_x, source_y, middle_x, source_y,
+                          middle_x, destination_y, destination_x, destination_y)
+            canvas.create_line(*points, fill="#68758a", width=2,
+                               arrow=tk.LAST, smooth=True, stipple="gray50",
+                               tags=("diagram-edge",))
+            label_x = (source_x + destination_x) / 2
+            label_y = (source_y + destination_y) / 2
+            if source is destination:
+                label_x = sx + sw + 42
+            label_lines = wrap_line(label)
+            label_lines = label_lines[:3]
+            label_text = "\n".join(label_lines)
+            label_width = min(320, max(relation_font.measure(line)
+                                       for line in label_lines) + 10)
+            label_height = relation_font.metrics("linespace") * len(label_lines) + 6
             canvas.create_rectangle(
                 label_x - label_width / 2, label_y - label_height / 2,
                 label_x + label_width / 2, label_y + label_height / 2,
-                fill="#f7f8fa", outline="")
+                fill="#f7f8fa", outline="", tags=("diagram-edge-label",))
             canvas.create_text(
-                label_x, label_y, text=label, fill=color,
-                font=relation_font)
-
-        add_function(target, 385, target_y, "target", "#fff3d6", "#bd8a29")
-
-        caller_y = 76
-        for index, fn in enumerate(callers):
-            key = f"caller-{index}"
-            height = card_height(fn)
-            add_function(fn, 24, caller_y, key, "#f0edff", "#8474b8")
-            add_connection(key, "target", "llama a", "#8474b8")
-            caller_y += height + gap
-
-        callee_y = 76
-        for index, fn in enumerate(callees):
-            key = f"callee-{index}"
-            height = card_height(fn)
-            add_function(fn, 746, callee_y, key, "#e9f5f2", "#539484")
-            add_connection("target", key, "llama a", "#539484")
-            callee_y += height + gap
+                label_x, label_y, text=label_text, fill="#45546b",
+                font=relation_font, width=310, justify="center",
+                tags=("diagram-edge-label",))
 
         canvas.tag_lower("all")
+        canvas.tag_raise("diagram-edge-label")
+        canvas.tag_raise("diagram-edge")
         canvas.tag_raise("diagram-node")
+        canvas.tag_raise("diagram-heading")
+        width = 48 + (max_level - min_level + 1) * (box_width + column_gap)
+        height = max(stack_heights.values()) + top + 24
         canvas.configure(scrollregion=(
-            0, 0, width, max(caller_y, callee_y, target_y + target_height) + 24))
+            0, 0, width, height))
 
     def _on_select(self, event=None):
         item = self.tree.focus()

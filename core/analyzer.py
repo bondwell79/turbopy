@@ -43,6 +43,14 @@ except AttributeError:  # Python < 3.10
 
 
 @dataclass
+class CallSite:
+    """Llamada detectada y contexto de control en el que aparece."""
+    name: str
+    lineno: int = 0
+    context: List[str] = field(default_factory=list)
+
+
+@dataclass
 class FunctionInfo:
     """Información estática sobre una función, método o bloque."""
     name: str
@@ -59,6 +67,7 @@ class FunctionInfo:
     complexity: int = 0          # nº aproximado de decisiones/bucles
     statements: int = 0          # nº de sentencias del cuerpo
     calls: List[str] = field(default_factory=list)      # llamadas externas
+    call_sites: List[CallSite] = field(default_factory=list)
     categories: List[str] = field(default_factory=list) # categorías detectadas
     parent: Optional[str] = None  # clase contenedora (para métodos)
     is_async: bool = False
@@ -278,6 +287,73 @@ def _function_scope_nodes(node: ast.AST):
         stack.extend(reversed(list(ast.iter_child_nodes(current))))
 
 
+class _CallSiteVisitor(ast.NodeVisitor):
+    """Recoge llamadas sin entrar en definiciones anidadas."""
+
+    def __init__(self):
+        self.context: List[str] = []
+        self.call_sites: List[CallSite] = []
+
+    def visit_FunctionDef(self, node):
+        return
+
+    visit_AsyncFunctionDef = visit_FunctionDef
+    visit_ClassDef = visit_FunctionDef
+    visit_Lambda = visit_FunctionDef
+
+    def visit_Call(self, node):
+        name = _dotted_name(node.func)
+        if name:
+            self.call_sites.append(CallSite(
+                name=name, lineno=getattr(node, "lineno", 0),
+                context=list(self.context)))
+        self.generic_visit(node)
+
+    def _visit_in_context(self, nodes, label):
+        self.context.append(label)
+        for node in nodes:
+            self.visit(node)
+        self.context.pop()
+
+    def visit_If(self, node):
+        condition = ast.unparse(node.test)
+        self._visit_in_context([node.test], f"condición: {condition}")
+        self._visit_in_context(node.body, f"si {condition}")
+        if node.orelse:
+            self._visit_in_context(node.orelse, f"si no ({condition})")
+
+    def visit_IfExp(self, node):
+        condition = ast.unparse(node.test)
+        self._visit_in_context([node.test], f"condición: {condition}")
+        self._visit_in_context([node.body], f"si {condition}")
+        self._visit_in_context([node.orelse], f"si no ({condition})")
+
+    def visit_For(self, node):
+        label = f"bucle: for {ast.unparse(node.target)} in {ast.unparse(node.iter)}"
+        self._visit_in_context([node.iter], label)
+        self._visit_in_context(node.body, label)
+        if node.orelse:
+            self._visit_in_context(node.orelse, "else del bucle")
+
+    visit_AsyncFor = visit_For
+
+    def visit_While(self, node):
+        condition = ast.unparse(node.test)
+        label = f"bucle: while {condition}"
+        self._visit_in_context([node.test], label)
+        self._visit_in_context(node.body, label)
+        if node.orelse:
+            self._visit_in_context(node.orelse, "else del bucle")
+
+
+def _call_sites(node: ast.AST, include_root: bool = False) -> List[CallSite]:
+    visitor = _CallSiteVisitor()
+    body = [node] if include_root else getattr(node, "body", [])
+    for statement in body:
+        visitor.visit(statement)
+    return visitor.call_sites
+
+
 def _annotation_accepts(annotation: ast.AST, actual_type: str) -> bool:
     allowed = _annotation_type_names(annotation)
     if not allowed or "Any" in allowed or actual_type == "desconocido":
@@ -423,7 +499,8 @@ def _build_function_info(node, filename: str, kind: str,
     calls: List[str] = []
     cats: Set[str] = set()
     returns = False
-    for sub in ast.walk(node):
+    fi.call_sites = _call_sites(node)
+    for sub in _function_scope_nodes(node):
         if isinstance(sub, ast.Call):
             root = _call_root(sub.func)
             dotted = _dotted_name(sub.func)
@@ -502,9 +579,8 @@ def analyze_file(path: str) -> FileAnalysis:
                 fi.docstring = "Punto de entrada ejecutado al lanzar como script."
                 fi.statements = _statement_count(node)
                 fi.complexity = _complexity(node)
-                fi.calls = list(dict.fromkeys(
-                    _dotted_name(sub.func) for sub in ast.walk(node)
-                    if isinstance(sub, ast.Call) and _dotted_name(sub.func)))
+                fi.call_sites = _call_sites(node, include_root=True)
+                fi.calls = list(dict.fromkeys(site.name for site in fi.call_sites))
                 fa.functions.append(fi)
             elif isinstance(node, (ast.For, ast.While, ast.With, ast.AsyncFor,
                                    ast.Try, ast.If)):

@@ -54,6 +54,10 @@ firma completa, docstring, complejidad estimada, sentencias, categorías
 español de lo que hace**. Los informes se pueden exportar a texto o JSON
 (`Proyecto ▸ Exportar informe de análisis…`).
 
+Con el menú contextual de una función se dibujan automáticamente hasta cinco
+niveles de conexiones hacia las funciones que la llaman y las que llama. Las
+conexiones muestran si cada llamada aparece en una condición o dentro de un bucle.
+
 El mismo análisis está disponible sin GUI con `--analyze` (ver arriba).
 
 Desde `Proyecto ▸ Ejecutar proyecto`, TurboPy ejecuta el fichero Python activo
