@@ -6,7 +6,21 @@ a = Analysis(
     pathex=[],
     binaries=[],
     datas=[('plugins', 'plugins'), ('turbopy_icon.xbm', '.')],
-    hiddenimports=['webbrowser'],
+    # Los plugins se distribuyen como datos y sus imports no se detectan al
+    # analizar turbopy.py. Incluir los módulos usados por los plugins incluidos.
+    hiddenimports=[
+        'ast',
+        'json',
+        'os',
+        'pathlib',
+        'symtable',
+        'tempfile',
+        'threading',
+        'tkinter',
+        'tkinter.ttk',
+        'urllib.request',
+        'webbrowser',
+    ],
     hookspath=[],
     hooksconfig={},
     runtime_hooks=[],
