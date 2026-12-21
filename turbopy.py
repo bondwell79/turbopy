@@ -233,6 +233,7 @@ class PythonText(tk.Text):
 
     def _on_yscroll(self, first, last):
         self._schedule_line_numbers()
+        self._y_scrollbar_cmd(first, last)
         # sincronizar la posición vertical de la barra de números
         frac = self._parse_frac(first)
         self._line_numbers.yview_moveto(frac)
