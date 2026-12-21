@@ -135,14 +135,17 @@ class PythonText(tk.Text):
             }.items()
         }
         self.configure(font=self._fonts["normal"])
-        self._line_numbers = tk.Text(master, width=4, padx=6, pady=3,
+        self._line_numbers = tk.Text(master, width=4, padx=6, pady=2,
                                      background="#f3f3f3", foreground="#8a8a8a",
                                      font=self._fonts["normal"], takefocus=0,
                                      border=0, state="disabled",
-                                     highlightthickness=0)
+                                     highlightthickness=0, wrap="none")
+        self._line_number_state = None
         self._updating = False
 
         self.tag_configure("sel", background="#add6ff")
+        self.tag_configure("search-match", background="#ffd866",
+                           foreground="#202124")
         self.tag_configure("code-jump", background="#fff0a8")
         named = self._fonts
         for name, (color, extra) in STYLE_COLORS.items():
@@ -151,6 +154,7 @@ class PythonText(tk.Text):
             if font_key:
                 cfg["font"] = named.get(font_key, named["normal"])
             self.tag_configure(name, **cfg)
+        self.tag_raise("search-match")
 
         vsb = ttk.Scrollbar(master, orient="vertical", command=self.yview)
         hsb = ttk.Scrollbar(master, orient="horizontal", command=self.xview)
@@ -211,26 +215,32 @@ class PythonText(tk.Text):
             return 0.0
 
     def _refresh_line_numbers(self):
-        """Redibuja los números de línea visibles.
-
-        La fracción «última línea visible» viene de Tk como pareja
-        «first last»; se usa el último valor para abarcar todas las líneas
-        visibles (el widget de números tiene su propio scroll).
-        """
+        """Mantiene el margen completo y sincroniza su posición vertical."""
         first_f = self._parse_frac(self.yview()[0])
-        last_f = self._parse_frac(self.yview()[-1])
         content = self.get("1.0", "end-1c")
         total = content.count("\n") + 1
-        first_i = max(1, int(first_f * total) + 1)
-        last_i = min(int(last_f * total) + 1, total)
-        lines = []
-        for i in range(first_i, last_i + 1):
-            marker = " ●" if self._dirty and i == self._current_line() else ""
-            lines.append(f"{i:>4}{marker}")
-        self._line_numbers.configure(state="normal")
-        self._line_numbers.delete("1.0", "end")
-        self._line_numbers.insert("1.0", "\n".join(lines))
-        self._line_numbers.configure(state="disabled")
+        current_line = self._current_line() if self._dirty else None
+        state = (total, self._dirty, current_line)
+        previous = self._line_number_state
+        if previous is None or previous[:2] != state[:2]:
+            self._line_numbers.configure(width=max(4, len(str(total))) + 2)
+            lines = []
+            for i in range(1, total + 1):
+                marker = " ●" if self._dirty and i == current_line else ""
+                lines.append(f"{i:>4}{marker}")
+            self._line_numbers.configure(state="normal")
+            self._line_numbers.delete("1.0", "end")
+            self._line_numbers.insert("1.0", "\n".join(lines))
+            self._line_numbers.configure(state="disabled")
+        elif state != previous and self._dirty:
+            self._line_numbers.configure(state="normal")
+            for line in {previous[2], current_line}:
+                if line is not None and 1 <= line <= total:
+                    self._line_numbers.delete(f"{line}.0", f"{line}.end")
+                    marker = " ●" if line == current_line else ""
+                    self._line_numbers.insert(f"{line}.0", f"{line:>4}{marker}")
+            self._line_numbers.configure(state="disabled")
+        self._line_number_state = state
         self._line_numbers.yview_moveto(first_f)
 
     def _schedule_line_numbers(self):
@@ -694,6 +704,7 @@ class NotebookEditor(ttk.Frame):
             self.current_path = new_path
         self.app._set_window_title()
         self._set_modified_marker()
+        text._schedule_line_numbers()
 
     def _tab_changed(self, event=None):
         text = self.current()
@@ -1206,6 +1217,7 @@ class SearchDialog(tk.Toplevel):
         self.title("Buscar y reemplazar" if mode == "replace" else "Buscar")
         self.resizable(False, False)
         self.attributes("-topmost", True)
+        self._matched_editor = None
 
         frm = ttk.Frame(self, padding=10)
         frm.pack(fill="both", expand=True)
@@ -1242,9 +1254,18 @@ class SearchDialog(tk.Toplevel):
             ttk.Button(btns, text="Reemplazar todo",
                        command=self.replace_all).pack(side="left")
         ttk.Button(btns, text="Cerrar", command=self.destroy).pack(side="left", padx=(4, 0))
-        self.find_var.trace_add("write", lambda *a: None)
+        self.find_var.trace_add("write", self._query_changed)
         self.bind("<Return>", lambda e: self.find_next())
         self.protocol("WM_DELETE_WINDOW", self.destroy)
+
+    def _query_changed(self, *_):
+        self._clear_search_match()
+
+    def _clear_search_match(self):
+        if self._matched_editor is not None:
+            self._matched_editor.tag_remove("search-match", "1.0", "end")
+            self._matched_editor.tag_remove("sel", "1.0", "end")
+            self._matched_editor = None
 
     def _pattern(self):
         text = self.find_var.get()
@@ -1265,20 +1286,33 @@ class SearchDialog(tk.Toplevel):
         if pat is None:
             return
         content = editor.get("1.0", "end-1c")
-        try:
-            start = editor.index("sel.last")
-        except tk.TclError:
-            start = editor.index("insert")
+        if self._matched_editor is not None and self._matched_editor is not editor:
+            self._clear_search_match()
+        matches = editor.tag_ranges("search-match")
+        if matches:
+            start = editor.index("search-match.last")
+        else:
+            try:
+                start = editor.index("sel.last")
+            except tk.TclError:
+                start = editor.index("insert")
         pos = self._find_in_text(pat, content, start)
         if pos is None:  # volver a empezar desde el inicio
             pos = self._find_in_text(pat, content, "1.0")
-        if pos is not None:
-            editor.tag_remove("sel", "1.0", "end")
-            match_text = self.find_var.get()
-            editor.tag_add("sel", pos, f"{pos}+{len(match_text)}c")
-            editor.mark_set("insert", pos)
-            editor.see(pos)
-            self.app.update_cursor_position()
+        if pos is None:
+            self._clear_search_match()
+            self.app.log_status(f"No se encontró: {self.find_var.get()}")
+            return
+        editor.tag_remove("search-match", "1.0", "end")
+        editor.tag_remove("sel", "1.0", "end")
+        end = f"{pos}+{len(self.find_var.get())}c"
+        editor.tag_add("search-match", pos, end)
+        editor.tag_add("sel", pos, end)
+        editor.tag_raise("search-match")
+        self._matched_editor = editor
+        editor.mark_set("insert", pos)
+        editor.see(pos)
+        self.app.update_cursor_position()
 
     def _find_in_text(self, pat, content, from_index):
         line, col = (int(x) for x in from_index.split("."))
@@ -1302,12 +1336,21 @@ class SearchDialog(tk.Toplevel):
         pat = self._pattern()
         if pat is None:
             return
-        if sel is not None and pat.fullmatch(sel):
-            start = editor.index("sel.first")
-            editor.delete("sel.first", "sel.last")
+        try:
+            start = editor.index("search-match.first")
+            end = editor.index("search-match.last")
+            sel = editor.get(start, end)
+        except tk.TclError:
+            start = editor.index("sel.first") if sel is not None else None
+            end = editor.index("sel.last") if sel is not None else None
+        if start is not None and sel is not None and pat.fullmatch(sel):
+            editor.tag_remove("search-match", start, end)
+            editor.tag_remove("sel", start, end)
+            editor.delete(start, end)
             replacement = self.replace_var.get()
             editor.insert(start, replacement)
             editor.mark_set("insert", f"{start}+{len(replacement)}c")
+            self._matched_editor = None
         self.find_next()
 
     def replace_all(self):
@@ -1320,6 +1363,7 @@ class SearchDialog(tk.Toplevel):
         content = editor.get("1.0", "end-1c")
         replacement = self.replace_var.get()
         new_content, count = pat.subn(lambda _match: replacement, content)
+        self._clear_search_match()
         if count:
             editor.delete("1.0", "end")
             editor.insert("1.0", new_content)
