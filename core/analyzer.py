@@ -502,6 +502,9 @@ def analyze_file(path: str) -> FileAnalysis:
                 fi.docstring = "Punto de entrada ejecutado al lanzar como script."
                 fi.statements = _statement_count(node)
                 fi.complexity = _complexity(node)
+                fi.calls = list(dict.fromkeys(
+                    _dotted_name(sub.func) for sub in ast.walk(node)
+                    if isinstance(sub, ast.Call) and _dotted_name(sub.func)))
                 fa.functions.append(fi)
             elif isinstance(node, (ast.For, ast.While, ast.With, ast.AsyncFor,
                                    ast.Try, ast.If)):

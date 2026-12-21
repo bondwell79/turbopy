@@ -128,3 +128,7 @@ turbopy/
     ├── herramientas.py     # plugin de ejemplo
     └── estadisticas.py     # plugin de ejemplo
 ```
+
+## Autor
+
+Programado por Rubén Pastor.

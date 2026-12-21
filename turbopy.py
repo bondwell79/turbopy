@@ -4,6 +4,7 @@ turbopy — editor de desarrollo para Python
 ==========================================
 
 Aplicación principal: GUI construida sobre tkinter.
+Programado por Rubén Pastor.
 
 Ejecución::
 
@@ -28,7 +29,6 @@ import os
 import queue
 import re
 import sys
-import textwrap
 import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
@@ -41,9 +41,9 @@ from core.python_runtime import PythonRuntime
 
 APP_NAME = "turbopy"
 APP_VERSION = "1.0.0"
+AUTHOR = "Rubén Pastor"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PYTHON_DIR = os.path.join(APP_DIR, "python")
-PYTHON_EXECUTABLE = os.path.join(PYTHON_DIR, "python.exe")
 LIBRARIES_DIR = os.path.join(APP_DIR, "librerias")
 
 # ---------------------------------------------------------------------------
@@ -127,12 +127,14 @@ class PythonText(tk.Text):
 
     def __init__(self, master, app, **kw):
         super().__init__(master, undo=True, wrap="none",
-                         font=("Consolas", 11), tabs=("4c",), **kw)
+                         font=(app.editor_font_family, app.font_size),
+                         tabs=("4c",), **kw)
         self.app = app
+        self._font_family = app.editor_font_family
         # Fuentes compartidas (permiten cambiar el tamaño con el zoom).
         import tkinter.font as tkfont
         self._fonts = {
-            key: tkfont.Font(family="Consolas", size=11, weight=weight,
+            key: tkfont.Font(family=self._font_family, size=app.font_size, weight=weight,
                              slant=slant)
             for key, (weight, slant) in {
                 "normal": ("normal", "roman"),
@@ -185,12 +187,36 @@ class PythonText(tk.Text):
         self.bind("<Button-5>", self._on_wheel_linux)
         self.bind("<<Modified>>", self._on_modified)
         self._dirty = False
+        self.apply_theme(self.app._palette())
 
     def set_font_size(self, size: int):
         """Cambia el tamaño de fuente del editor y sus números de línea."""
         for font in self._fonts.values():
             font.configure(size=size)
         self._refresh_line_numbers()
+
+    def set_font_family(self, family: str):
+        """Cambia la familia tipográfica del editor."""
+        self._font_family = family
+        for font in self._fonts.values():
+            font.configure(family=family)
+
+    def apply_theme(self, palette):
+        self.configure(background=palette["editor_bg"],
+                       foreground=palette["editor_fg"],
+                       insertbackground=palette["editor_fg"],
+                       selectbackground=palette["selection"])
+        self._line_numbers.configure(
+            background=palette["gutter_bg"],
+            foreground=palette["gutter_fg"])
+        self.tag_configure("sel", background=palette["selection"])
+        self.tag_configure("search-match", background=palette["search_match"],
+                           foreground=palette["editor_fg"])
+        self.tag_configure("code-jump", background=palette["code_jump"])
+        for name, (light_color, _extra) in STYLE_COLORS.items():
+            color = (palette["syntax"].get(name, light_color)
+                     if palette["mode"] == "noche" else light_color)
+            self.tag_configure(name, foreground=color)
 
     def highlight_range(self, start_line: int, end_line: int):
         """Resalta un bloque y lleva el cursor a su primera línea."""
@@ -402,6 +428,8 @@ class NotebookEditor(ttk.Frame):
         lbl = ttk.Label(frame, text="turbopy — editor Python",
                         font=("Segoe UI", 18, "bold"), foreground="#333")
         lbl.pack(pady=(40, 6))
+        ttk.Label(frame, text=f"Programado por {AUTHOR}",
+                  foreground="#666").pack(pady=(0, 14))
         hints = [
             "Abre una carpeta:  Archivo ▸ Abrir carpeta…",
             "Nuevo fichero:  Ctrl+N     Guardar:  Ctrl+S",
@@ -938,138 +966,166 @@ class AnalysisPanel(ttk.Frame):
         if pa is None:
             return
         functions = [fn for fa in pa.files for fn in fa.definitions]
-        target_names = {target.name, target.qualified_name}
 
-        def matches(call: str) -> bool:
-            return call in target_names or call.rsplit(".", 1)[-1] == target.name
+        def resolve_call(call: str, caller: analyzer.FunctionInfo):
+            """Resuelve solo nombres que apuntan sin ambigüedad a código del proyecto."""
+            call = call.strip()
+            if not call:
+                return None
 
-        callers = [fn for fn in functions
-                   if any(matches(call) for call in fn.calls)]
-        callees = [fn for fn in functions if fn is not target
-                   and any(matches(call) for call in target.calls)]
+            qualified = [fn for fn in functions
+                         if fn.qualified_name == call]
+            if len(qualified) == 1:
+                return qualified[0]
+
+            if caller.parent and call.startswith(("self.", "cls.")):
+                method_name = call.rsplit(".", 1)[-1]
+                local_methods = [fn for fn in functions
+                                 if fn.parent == caller.parent
+                                 and fn.name == method_name
+                                 and fn.filename == caller.filename]
+                if len(local_methods) == 1:
+                    return local_methods[0]
+
+            # Un nombre sin calificador solo se resuelve si es único en el
+            # ámbito del fichero (o único en todo el proyecto).
+            if "." not in call:
+                named = [fn for fn in functions if fn.name == call]
+                local = [fn for fn in named
+                         if fn.filename == caller.filename]
+                if caller.parent:
+                    same_class = [fn for fn in local
+                                  if fn.parent == caller.parent]
+                    if len(same_class) == 1:
+                        return same_class[0]
+                if len(local) == 1:
+                    return local[0]
+                if not local and len(named) == 1:
+                    return named[0]
+            return None
+
+        callers_by_id = {
+            id(fn): fn for fn in functions
+            if any(resolve_call(call, fn) is target for call in fn.calls)
+        }
+        callers = list(callers_by_id.values())
+        callees_by_id = {}
+        for call in target.calls:
+            resolved = resolve_call(call, target)
+            if resolved is not None:
+                callees_by_id[id(resolved)] = resolved
+        callees = list(callees_by_id.values())
         canvas = self.app.editor.open_diagram(target.qualified_name)
         self._draw_connections_canvas(canvas, target, callers, callees)
 
     def _draw_connections_canvas(self, canvas, target, callers, callees):
-        width = 1040
-        box_width = 280
-        positions = {}
+        import tkinter.font as tkfont
 
-        def add_box(key, x, y, title, body, fill, outline="#65758b",
-                    text_color="#202938"):
+        width = 1050
+        box_width = 280
+        text_width = box_width - 24
+        gap = 26
+        positions = {}
+        card_font = tkfont.Font(root=canvas, family="Segoe UI", size=10)
+        relation_font = tkfont.Font(root=canvas, family="Segoe UI", size=9)
+
+        def wrap_line(text):
             lines = []
-            for line in (title, *body):
-                lines.extend(textwrap.wrap(
-                    str(line), width=34, break_long_words=True,
-                    break_on_hyphens=False) or [""])
-            height = max(76, 28 + 20 * len(lines))
-            positions[key] = (x, y, box_width, height)
+            current = ""
+            for word in str(text).split():
+                candidate = f"{current} {word}".strip()
+                if card_font.measure(candidate) <= text_width:
+                    current = candidate
+                    continue
+                if current:
+                    lines.append(current)
+                    current = ""
+                part = ""
+                for char in word:
+                    if part and card_font.measure(part + char) > text_width:
+                        lines.append(part)
+                        part = char
+                    else:
+                        part += char
+                current = part
+            if current or not lines:
+                lines.append(current)
+            return lines
+
+        def card_lines(fn):
+            return (wrap_line(fn.signature)
+                    + wrap_line(f"{fn.filename}:{fn.lineno}"))
+
+        def card_height(fn):
+            return max(76, 24 + card_font.metrics("linespace") * len(card_lines(fn)))
+
+        caller_stack = sum(card_height(fn) for fn in callers) + gap * max(0, len(callers) - 1)
+        callee_stack = sum(card_height(fn) for fn in callees) + gap * max(0, len(callees) - 1)
+        target_height = card_height(target)
+        target_y = max(76, (max(caller_stack, callee_stack) - target_height) / 2 + 76)
+
+        def add_function(fn, x, y, key, fill, outline):
+            height = card_height(fn)
+            tag = f"function-node-{key}"
             canvas.create_rectangle(
                 x, y, x + box_width, y + height, fill=fill,
-                outline=outline, width=2, tags=("diagram-node",))
+                outline=outline, width=2, tags=("diagram-node", tag))
             canvas.create_text(
                 x + box_width / 2, y + height / 2,
-                text="\n".join(lines), width=box_width - 24,
-                justify="center", fill=text_color,
-                font=("Segoe UI", 10), tags=("diagram-node",))
-            return height
+                text="\n".join(card_lines(fn)), width=text_width,
+                justify="center", fill="#202938",
+                font=card_font, tags=("diagram-node", tag))
+            positions[key] = (x, y, box_width, height)
+            path = os.path.join(self.app.project_path, fn.filename)
+            canvas.tag_bind(
+                tag, "<Button-1>",
+                lambda event, path=path, fn=fn: self.app.editor.jump_to(
+                    path, fn.lineno, fn.end_lineno))
+            canvas.tag_bind(tag, "<Enter>",
+                            lambda event: canvas.configure(cursor="hand2"))
+            canvas.tag_bind(tag, "<Leave>",
+                            lambda event: canvas.configure(cursor=""))
 
-        canvas.create_text(
-            32, 18,
-            text="Relaciones estáticas por llamadas; tipos según anotaciones y valores literales",
-            anchor="nw", fill="#46556a", font=("Segoe UI", 10, "italic"))
-        top_y = 52
-        params = [f"{name}: {type_name}"
-                  for name, type_name in target.parameter_types.items()]
-        if not params:
-            params = ["(sin parámetros detectados)"]
-        input_height = add_box("input", 24, top_y, "ENTRADAS", params,
-                               "#e8f3ff", "#5c8db8")
-        signature = target.signature
-        function_height = add_box(
-            "target", 380, top_y, "FUNCIÓN OBJETIVO",
-            [signature, f"{target.filename}:{target.lineno}"],
-            "#fff3d6", "#bd8a29")
-        return_height = add_box(
-            "return", 736, top_y, "RETORNO", [target.return_type],
-            "#eaf6eb", "#5b9860")
-
-        def connect(source, destination, color="#526579"):
+        def add_connection(source, destination, label, color):
             sx, sy, sw, sh = positions[source]
             dx, dy, _, dh = positions[destination]
-            canvas.create_line(
-                sx + sw, sy + sh / 2, dx, dy + dh / 2,
-                fill=color, width=2, arrow=tk.LAST)
+            start = (sx + sw, sy + sh / 2)
+            end = (dx, dy + dh / 2)
+            canvas.create_line(*start, *end, fill=color, width=2, arrow=tk.LAST)
+            label_x = (start[0] + end[0]) / 2
+            label_y = (start[1] + end[1]) / 2
+            label_width = relation_font.measure(label) + 10
+            label_height = relation_font.metrics("linespace") + 4
+            canvas.create_rectangle(
+                label_x - label_width / 2, label_y - label_height / 2,
+                label_x + label_width / 2, label_y + label_height / 2,
+                fill="#f7f8fa", outline="")
+            canvas.create_text(
+                label_x, label_y, text=label, fill=color,
+                font=relation_font)
 
-        connect("input", "target")
-        connect("target", "return")
-        canvas.create_text(340, top_y + max(input_height, function_height) / 2,
-                           text="pasa", fill="#526579", font=("Segoe UI", 9))
-        canvas.create_text(704, top_y + max(return_height, function_height) / 2,
-                           text="devuelve", fill="#526579", font=("Segoe UI", 9))
+        add_function(target, 385, target_y, "target", "#fff3d6", "#bd8a29")
 
-        relations_y = top_y + max(input_height, function_height, return_height) + 82
-        canvas.create_text(24, relations_y - 26, text="LLAMADA DESDE",
-                           anchor="nw", fill="#46556a",
-                           font=("Segoe UI", 10, "bold"))
-        canvas.create_text(736, relations_y - 26, text="LLAMA A",
-                           anchor="nw", fill="#46556a",
-                           font=("Segoe UI", 10, "bold"))
-
-        def relation_body(fn):
-            args = ", ".join(
-                f"{name}: {type_name}"
-                for name, type_name in fn.parameter_types.items()) or "sin parámetros"
-            return [f"{fn.qualified_name}({args})",
-                    f"retorno: {fn.return_type}",
-                    f"{fn.filename}:{fn.lineno}"]
-
-        relation_bottom = relations_y
-        caller_y = relations_y
+        caller_y = 76
         for index, fn in enumerate(callers):
-            y = caller_y
             key = f"caller-{index}"
-            height = add_box(key, 24, y, "LLAMADOR", relation_body(fn),
-                             "#f0edff", "#8474b8")
-            sx, sy, sw, sh = positions[key]
-            tx, ty, _, th = positions["target"]
-            canvas.create_line(sx + sw, sy + sh / 2, tx, ty + th / 2,
-                               fill="#8474b8", width=2, arrow=tk.LAST)
-            caller_y += height + 28
-            relation_bottom = max(relation_bottom, y + height)
-        callee_y = relations_y
+            height = card_height(fn)
+            add_function(fn, 24, caller_y, key, "#f0edff", "#8474b8")
+            add_connection(key, "target", "llama a", "#8474b8")
+            caller_y += height + gap
+
+        callee_y = 76
         for index, fn in enumerate(callees):
-            y = callee_y
             key = f"callee-{index}"
-            height = add_box(key, 736, y, "DEPENDENCIA", relation_body(fn),
-                             "#e9f5f2", "#539484")
-            sx, sy, sw, sh = positions["target"]
-            dx, dy, _, dh = positions[key]
-            canvas.create_line(sx + sw, sy + sh / 2, dx, dy + dh / 2,
-                               fill="#539484", width=2, arrow=tk.LAST)
-            callee_y += height + 28
-            relation_bottom = max(relation_bottom, y + height)
+            height = card_height(fn)
+            add_function(fn, 746, callee_y, key, "#e9f5f2", "#539484")
+            add_connection("target", key, "llama a", "#539484")
+            callee_y += height + gap
 
-        if not callers:
-            height = add_box("no-callers", 24, relations_y, "LLAMADORES",
-                             ["No detectados"], "#f4f4f4")
-            relation_bottom = max(relation_bottom, relations_y + height)
-        if not callees:
-            height = add_box("no-callees", 736, relations_y, "DEPENDENCIAS",
-                             ["No detectadas"], "#f4f4f4")
-            relation_bottom = max(relation_bottom, relations_y + height)
-
-        anomaly_y = relation_bottom + 48
-        anomaly_body = target.anomalies or [
-            "No se detectaron incompatibilidades estáticas claras."]
-        add_box("anomalies", 24, anomaly_y, "ANOMALÍAS / VALIDACIÓN",
-                anomaly_body,
-                "#ffe8e8" if target.anomalies else "#edf6ed",
-                "#c43d3d" if target.anomalies else "#5b9860",
-                "#a52020" if target.anomalies else "#285c32")
         canvas.tag_lower("all")
         canvas.tag_raise("diagram-node")
-        canvas.configure(scrollregion=(0, 0, width, anomaly_y + 100))
+        canvas.configure(scrollregion=(
+            0, 0, width, max(caller_y, callee_y, target_y + target_height) + 24))
 
     def _on_select(self, event=None):
         item = self.tree.focus()
@@ -1476,7 +1532,7 @@ class PythonPackagesDialog(tk.Toplevel):
     def __init__(self, master, app):
         super().__init__(master)
         self.app = app
-        self.runtime = PythonRuntime(PYTHON_EXECUTABLE, LIBRARIES_DIR)
+        self.runtime = PythonRuntime(app.python_executable, app.libraries_dir)
         self.title("Paquetes Python de TurboPy")
         self.geometry("480x420")
         self.transient(master)
@@ -1567,6 +1623,121 @@ class PythonPackagesDialog(tk.Toplevel):
         self.refresh()
 
 
+class ConfigurationDialog(tk.Toplevel):
+    """Preferencias de interfaz y directorios usados por TurboPy."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        import tkinter.font as tkfont
+
+        self.app = app
+        self.title("Configuración de TurboPy")
+        self.transient(master)
+        self.resizable(False, False)
+
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill="both", expand=True)
+
+        appearance = ttk.LabelFrame(frame, text="Interfaz y editor", padding=8)
+        appearance.pack(fill="x")
+        families = sorted(set(tkfont.families(self)), key=str.casefold)
+        self.ui_font = tk.StringVar(value=app.ui_font_family)
+        self.ui_size = tk.IntVar(value=app.ui_font_size)
+        self.editor_font = tk.StringVar(value=app.editor_font_family)
+        self.editor_size = tk.IntVar(value=app.font_size)
+
+        ttk.Label(appearance, text="Fuente de interfaz:").grid(
+            row=0, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Combobox(appearance, textvariable=self.ui_font, values=families,
+                     state="readonly", width=24).grid(
+                         row=0, column=1, sticky="ew", pady=3)
+        ttk.Label(appearance, text="Tamaño:").grid(
+            row=0, column=2, sticky="e", padx=(10, 4))
+        ttk.Spinbox(appearance, from_=8, to=18, textvariable=self.ui_size,
+                    width=5).grid(row=0, column=3, sticky="w")
+
+        ttk.Label(appearance, text="Fuente del editor:").grid(
+            row=1, column=0, sticky="w", padx=(0, 8), pady=3)
+        ttk.Combobox(appearance, textvariable=self.editor_font, values=families,
+                     state="readonly", width=24).grid(
+                         row=1, column=1, sticky="ew", pady=3)
+        ttk.Label(appearance, text="Tamaño:").grid(
+            row=1, column=2, sticky="e", padx=(10, 4))
+        ttk.Spinbox(appearance, from_=8, to=28,
+                    textvariable=self.editor_size, width=5).grid(
+                        row=1, column=3, sticky="w")
+        appearance.columnconfigure(1, weight=1)
+
+        colors = ttk.LabelFrame(frame, text="Colores", padding=8)
+        colors.pack(fill="x", pady=(8, 0))
+        self.color_mode = tk.StringVar(value=app.color_mode)
+        ttk.Radiobutton(colors, text="Modo actual (claro)",
+                        variable=self.color_mode, value="actual").pack(
+                            side="left", padx=(0, 18))
+        ttk.Radiobutton(colors, text="Modo noche",
+                        variable=self.color_mode, value="noche").pack(side="left")
+
+        resources = ttk.LabelFrame(frame, text="Directorios de recursos", padding=8)
+        resources.pack(fill="x", pady=(8, 0))
+        self.paths = {
+            "python_dir": tk.StringVar(value=app.python_dir),
+            "libraries_dir": tk.StringVar(value=app.libraries_dir),
+            "plugin_dir": tk.StringVar(value=app.plugin_dir),
+        }
+        for row, (key, label) in enumerate((
+                ("python_dir", "Python integrado:"),
+                ("libraries_dir", "Bibliotecas:"),
+                ("plugin_dir", "Plugins de usuario:"))):
+            ttk.Label(resources, text=label).grid(
+                row=row, column=0, sticky="w", padx=(0, 8), pady=3)
+            ttk.Entry(resources, textvariable=self.paths[key], width=52).grid(
+                row=row, column=1, sticky="ew", pady=3)
+            ttk.Button(resources, text="Examinar…",
+                       command=lambda var=self.paths[key]: self._browse(var)).grid(
+                           row=row, column=2, padx=(6, 0), pady=3)
+        resources.columnconfigure(1, weight=1)
+
+        buttons = ttk.Frame(frame)
+        buttons.pack(fill="x", pady=(10, 0))
+        ttk.Button(buttons, text="Aplicar", command=self.apply).pack(side="right")
+        ttk.Button(buttons, text="Cerrar", command=self.destroy).pack(
+            side="right", padx=(0, 6))
+
+        app._center_popup(self)
+
+    def _browse(self, variable):
+        initial = variable.get().strip()
+        path = filedialog.askdirectory(
+            parent=self,
+            initialdir=initial if os.path.isdir(initial) else APP_DIR)
+        if path:
+            variable.set(path)
+
+    def apply(self):
+        try:
+            ui_size = int(self.ui_size.get())
+            editor_size = int(self.editor_size.get())
+            if not 8 <= ui_size <= 18 or not 8 <= editor_size <= 28:
+                raise ValueError("El tamaño está fuera del rango permitido.")
+            raw_paths = {key: variable.get().strip()
+                         for key, variable in self.paths.items()}
+            if any(not value for value in raw_paths.values()):
+                raise ValueError("Indica una ruta para cada directorio.")
+            paths = {
+                key: os.path.abspath(os.path.expanduser(value))
+                for key, value in raw_paths.items()
+            }
+        except (tk.TclError, ValueError) as exc:
+            messagebox.showerror("Configuración", str(exc), parent=self)
+            return
+
+        self.app.apply_preferences(
+            ui_font_family=self.ui_font.get(), ui_font_size=ui_size,
+            editor_font_family=self.editor_font.get(),
+            editor_font_size=editor_size, color_mode=self.color_mode.get(),
+            **paths)
+
+
 # ---------------------------------------------------------------------------
 # Aplicación
 # ---------------------------------------------------------------------------
@@ -1580,9 +1751,22 @@ class TurboPyApp:
         root.title(APP_NAME)
         root.geometry("1280x800")
         root.minsize(800, 500)
+        self._icon_image = None
+        self._set_app_icon()
 
         self.project_path = None
-        self.font_size = 11
+        self.settings_path = os.path.join(
+            os.path.expanduser("~"), f".{APP_NAME}", "settings.json")
+        self.settings = self._load_settings()
+        self.ui_font_family = self.settings["ui_font_family"]
+        self.ui_font_size = self.settings["ui_font_size"]
+        self.editor_font_family = self.settings["editor_font_family"]
+        self.font_size = self.settings["editor_font_size"]
+        self.color_mode = self.settings["color_mode"]
+        self.python_dir = self.settings["python_dir"]
+        self.python_executable = os.path.join(self.python_dir, "python.exe")
+        self.libraries_dir = self.settings["libraries_dir"]
+        self.plugin_dir = self.settings["plugin_dir"]
         self._last_search_term = ""
         self._plugin_items: list[tuple] = []
         self._running_processes: set = set()
@@ -1591,6 +1775,7 @@ class TurboPyApp:
         self._build_layout()
         self.editor = NotebookEditor(self.main_area, self)
         self.editor.grid(row=0, column=0, sticky="nsew")
+        self._apply_theme()
 
         self.plugin_manager = PluginManager(app=self, plugin_dirs=self._plugin_dirs())
         self._load_plugins()
@@ -1603,25 +1788,284 @@ class TurboPyApp:
         root.bind_all("<Control-0>", lambda e: self.zoom(0))
         self._center_window()
 
+    def _set_app_icon(self):
+        icon_path = os.path.join(APP_DIR, "turbopy_icon.xbm")
+        if not os.path.isfile(icon_path):
+            return
+        try:
+            with open(icon_path, "r", encoding="ascii") as fh:
+                source = fh.read()
+            width = int(re.search(r"#define turbopy_icon_width (\d+)", source)[1])
+            height = int(re.search(r"#define turbopy_icon_height (\d+)", source)[1])
+            body = re.search(r"turbopy_icon_bits\[\] = \{(.*?)\}",
+                             source, re.S)[1]
+            bits = [int(value, 16) for value in re.findall(r"0x([0-9a-fA-F]+)", body)]
+            row_bytes = (width + 7) // 8
+            if len(bits) != row_bytes * height:
+                return
+
+            image = tk.PhotoImage(master=self.root, width=width, height=height)
+            for y in range(height):
+                colors = [
+                    "#ffffff" if bits[y * row_bytes + x // 8] & (1 << (x % 8))
+                    else "#c62828"
+                    for x in range(width)
+                ]
+                image.put("{" + " ".join(colors) + "}", to=(0, y))
+            self.root.iconphoto(True, image)
+            self._icon_image = image
+        except (OSError, IndexError, TypeError, ValueError, tk.TclError):
+            return
+
+    def _load_settings(self):
+        settings = {
+            "ui_font_family": "Segoe UI",
+            "ui_font_size": 10,
+            "editor_font_family": "Consolas",
+            "editor_font_size": 11,
+            "color_mode": "actual",
+            "python_dir": PYTHON_DIR,
+            "libraries_dir": LIBRARIES_DIR,
+            "plugin_dir": os.path.join(
+                os.path.expanduser("~"), f".{APP_NAME}", "plugins"),
+        }
+        try:
+            with open(self.settings_path, "r", encoding="utf-8") as fh:
+                stored = json.load(fh)
+            for key in settings:
+                if key in stored:
+                    settings[key] = stored[key]
+        except (OSError, ValueError, TypeError):
+            pass
+        for key, low, high in (("ui_font_size", 8, 18),
+                               ("editor_font_size", 8, 28)):
+            try:
+                settings[key] = max(low, min(high, int(settings[key])))
+            except (TypeError, ValueError):
+                settings[key] = 10 if key == "ui_font_size" else 11
+        for key in ("ui_font_family", "editor_font_family"):
+            if not isinstance(settings[key], str) or not settings[key].strip():
+                settings[key] = "Segoe UI" if key == "ui_font_family" else "Consolas"
+        if settings["color_mode"] not in {"actual", "noche"}:
+            settings["color_mode"] = "actual"
+        path_defaults = {
+            "python_dir": PYTHON_DIR,
+            "libraries_dir": LIBRARIES_DIR,
+            "plugin_dir": os.path.join(
+                os.path.expanduser("~"), f".{APP_NAME}", "plugins"),
+        }
+        for key in ("python_dir", "libraries_dir", "plugin_dir"):
+            if not isinstance(settings[key], str) or not settings[key].strip():
+                settings[key] = path_defaults[key]
+            settings[key] = os.path.abspath(os.path.expanduser(settings[key]))
+        return settings
+
     # -- configuración visual --------------------------------------------------
+    def _palette(self):
+        if self.color_mode == "noche":
+            return {
+                "mode": "noche", "bg": "#1e1e1e", "surface": "#252526",
+                "fg": "#d4d4d4", "muted": "#9da0a6",
+                "tab_bg": "#2d2d30", "tab_active": "#37373d",
+                "tab_selected": "#1e1e1e", "tab_fg": "#9da0a6",
+                "tab_selected_fg": "#ffffff",
+                "editor_bg": "#1e1e1e", "editor_fg": "#d4d4d4",
+                "gutter_bg": "#252526", "gutter_fg": "#858585",
+                "selection": "#264f78", "search_match": "#613214",
+                "code_jump": "#4b4b22",
+                "syntax": {
+                    "keyword": "#569cd6", "builtin": "#4ec9b0",
+                    "comment": "#6a9955", "string": "#ce9178",
+                    "decorator": "#dcdcaa", "defname": "#dcdcaa",
+                    "classname": "#4ec9b0", "number": "#b5cea8",
+                    "operator": "#d4d4d4",
+                },
+            }
+        return {
+            "mode": "actual", "bg": "#f0f0f0", "surface": "#ffffff",
+            "fg": "#202124", "muted": "#666666",
+            "tab_bg": "#e5e5e5", "tab_active": "#f4f4f4",
+            "tab_selected": "#ffffff", "tab_fg": "#555555",
+            "tab_selected_fg": "#202124",
+            "editor_bg": "#ffffff", "editor_fg": "#202124",
+            "gutter_bg": "#f3f3f3", "gutter_fg": "#8a8a8a",
+            "selection": "#add6ff", "search_match": "#ffd866",
+            "code_jump": "#fff0a8", "syntax": {},
+        }
+
     def _configure_styles(self):
+        import tkinter.font as tkfont
+
         style = ttk.Style()
         try:
-            theme = ("vista" if sys.platform == "win32"
+            theme = ("clam" if self.color_mode == "noche" else
+                     "vista" if sys.platform == "win32"
                      and "vista" in style.theme_names() else "clam")
             style.theme_use(theme)
         except tk.TclError:
             pass
-        style.configure("TNotebook.Tab", padding=(10, 4))
-        style.configure("Status.TLabel", padding=(8, 3))
-        style.configure("Treeview", rowheight=22)
+        palette = self._palette()
+        style.configure(".", font=(self.ui_font_family, self.ui_font_size),
+                        background=palette["bg"], foreground=palette["fg"])
+        for name in ("TFrame", "TLabelframe", "TLabelframe.Label", "TLabel"):
+            style.configure(name, background=palette["bg"],
+                            foreground=palette["fg"])
+        for name in ("TButton", "TCheckbutton", "TRadiobutton"):
+            style.configure(name, background=palette["bg"],
+                            foreground=palette["fg"])
+            style.map(name, background=[("active", palette["surface"])])
+        style.configure("TEntry", fieldbackground=palette["surface"],
+                        foreground=palette["fg"])
+        style.configure("TCombobox", fieldbackground=palette["surface"],
+                        foreground=palette["fg"])
+        style.configure("TNotebook", background=palette["bg"], borderwidth=0)
+        style.configure("TNotebook.Tab", padding=(10, 4),
+                        background=palette["tab_bg"],
+                        foreground=palette["tab_fg"])
+        style.map(
+            "TNotebook.Tab",
+            background=[("selected", palette["tab_selected"]),
+                        ("active", palette["tab_active"])],
+            foreground=[("selected", palette["tab_selected_fg"]),
+                        ("active", palette["fg"])])
+        style.configure("Treeview", rowheight=22,
+                        background=palette["surface"],
+                        fieldbackground=palette["surface"],
+                        foreground=palette["fg"])
+        style.map("Treeview", background=[("selected", palette["selection"])],
+                  foreground=[("selected", palette["fg"])])
+        style.configure("Treeview.Heading", background=palette["bg"],
+                        foreground=palette["fg"])
+        style.configure("Status.TLabel", padding=(8, 3),
+                        background=palette["bg"], foreground=palette["fg"])
+
+        for name in ("TkDefaultFont", "TkTextFont", "TkMenuFont",
+                     "TkHeadingFont", "TkCaptionFont", "TkSmallCaptionFont",
+                     "TkIconFont", "TkTooltipFont"):
+            try:
+                tkfont.nametofont(name, root=self.root).configure(
+                    family=self.ui_font_family, size=self.ui_font_size)
+            except tk.TclError:
+                continue
+
+    def _apply_theme(self):
+        import tkinter.font as tkfont
+
+        palette = self._palette()
+        self._configure_styles()
+        self.root.configure(background=palette["bg"])
+        self.root.option_add("*Font", (self.ui_font_family, self.ui_font_size))
+
+        pending = [self.root]
+        editors = []
+        gutters = set()
+        while pending:
+            widget = pending.pop()
+            pending.extend(widget.winfo_children())
+            if isinstance(widget, PythonText):
+                editors.append(widget)
+                gutters.add(widget._line_numbers)
+                continue
+            if widget in gutters:
+                continue
+            if isinstance(widget, ttk.Widget):
+                continue
+            if isinstance(widget, tk.Menu):
+                widget.configure(
+                    background=palette["surface"], foreground=palette["fg"],
+                    activebackground=palette["selection"],
+                    activeforeground=palette["fg"])
+            else:
+                options = {
+                    "background": palette["surface"],
+                    "foreground": palette["fg"],
+                }
+                if widget.winfo_class() in {"Text", "Entry"}:
+                    options["insertbackground"] = palette["fg"]
+                    options["selectbackground"] = palette["selection"]
+                if widget.winfo_class() == "Listbox":
+                    options["selectbackground"] = palette["selection"]
+                    options["selectforeground"] = palette["fg"]
+                for option, value in options.items():
+                    try:
+                        widget.configure(**{option: value})
+                    except tk.TclError:
+                        continue
+
+            try:
+                current_font = widget.cget("font")
+            except (tk.TclError, AttributeError):
+                current_font = ""
+            if current_font and not str(current_font).startswith("Tk"):
+                try:
+                    font = tkfont.Font(root=widget, font=current_font)
+                    if not hasattr(widget, "_turbopy_base_font_size"):
+                        widget._turbopy_base_font_size = max(
+                            1, abs(int(font.cget("size"))))
+                    font.configure(
+                        family=self.ui_font_family,
+                        size=max(1, round(widget._turbopy_base_font_size
+                                          * self.ui_font_size / 10)))
+                    widget._turbopy_font = font
+                    widget.configure(font=font)
+                except (tk.TclError, TypeError, ValueError):
+                    pass
+
+        for editor in editors:
+            editor.set_font_family(self.editor_font_family)
+            editor.set_font_size(self.font_size)
+            editor.apply_theme(palette)
 
     def _plugin_dirs(self) -> list[str]:
         here = os.path.dirname(os.path.abspath(__file__))
         dirs = [os.path.join(here, "plugins")]
-        user_dir = os.path.join(os.path.expanduser("~"), f".{APP_NAME}", "plugins")
-        dirs.append(user_dir)
+        dirs.append(self.plugin_dir)
         return dirs
+
+    def open_configuration(self):
+        ConfigurationDialog(self.root, self)
+
+    def _save_settings(self):
+        try:
+            os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
+            with open(self.settings_path, "w", encoding="utf-8") as fh:
+                json.dump(self.settings, fh, ensure_ascii=False, indent=2)
+        except OSError as exc:
+            messagebox.showerror(
+                "Configuración", f"No se pudieron guardar las preferencias:\n{exc}",
+                parent=self.root)
+            return False
+        return True
+
+    def apply_preferences(self, *, ui_font_family, ui_font_size,
+                          editor_font_family, editor_font_size, color_mode,
+                          python_dir, libraries_dir, plugin_dir):
+        previous_plugin_dir = self.plugin_dir
+        self.ui_font_family = ui_font_family
+        self.ui_font_size = ui_font_size
+        self.editor_font_family = editor_font_family
+        self.font_size = editor_font_size
+        self.color_mode = color_mode
+        self.python_dir = python_dir
+        self.python_executable = os.path.join(self.python_dir, "python.exe")
+        self.libraries_dir = libraries_dir
+        self.plugin_dir = plugin_dir
+        self.settings = {
+            "ui_font_family": self.ui_font_family,
+            "ui_font_size": self.ui_font_size,
+            "editor_font_family": self.editor_font_family,
+            "editor_font_size": self.font_size,
+            "color_mode": self.color_mode,
+            "python_dir": self.python_dir,
+            "libraries_dir": self.libraries_dir,
+            "plugin_dir": self.plugin_dir,
+        }
+        self._save_settings()
+        self._apply_theme()
+        if hasattr(self, "plugin_manager") and previous_plugin_dir != self.plugin_dir:
+            self.plugin_manager.plugin_dirs = self._plugin_dirs()
+            self.reload_plugins()
+        self.log_status("Configuración aplicada")
 
     # -- construcción de la interfaz --------------------------------------------
     def _build_layout(self):
@@ -1684,6 +2128,11 @@ class TurboPyApp:
         proj_menu.add_command(label="Exportar informe de análisis…",
                               command=self.export_report)
         menubar.add_cascade(label="Proyecto", menu=proj_menu)
+
+        config_menu = tk.Menu(menubar, tearoff=0)
+        config_menu.add_command(label="Preferencias…",
+                                command=self.open_configuration)
+        menubar.add_cascade(label="Configuración", menu=config_menu)
 
         self.plugin_menu = tk.Menu(menubar, tearoff=0)
         self.plugin_menu.add_command(label="Recargar plugins…",
@@ -1973,7 +2422,7 @@ class TurboPyApp:
         output.protocol("WM_DELETE_WINDOW", close_output)
 
         def execute():
-            runtime = PythonRuntime(PYTHON_EXECUTABLE, LIBRARIES_DIR)
+            runtime = PythonRuntime(self.python_executable, self.libraries_dir)
             version = runtime.ensure_installed()
             return version, runtime.start_script(script, working_directory=project)
 
@@ -2145,6 +2594,8 @@ class TurboPyApp:
         for text in self.editor.pages.values():
             text.set_font_size(self.font_size)
             text.highlight()
+        self.settings["editor_font_size"] = self.font_size
+        self._save_settings()
         self.log_status(f"Tamaño de fuente: {self.font_size}")
 
     # -- estado -------------------------------------------------------------------
@@ -2258,6 +2709,10 @@ class TurboPyApp:
         for name in list(self.plugin_manager.plugins):
             self.plugin_manager.unload(name)
         self._plugin_items.clear()
+        last = self.plugin_menu.index("end")
+        while last is not None and last >= 2:
+            self.plugin_menu.delete(last)
+            last = self.plugin_menu.index("end")
         # reconstruir menú de plugins
         for path in self.plugin_manager.discover():
             info = self.plugin_manager.load_file(path)
@@ -2290,6 +2745,7 @@ class TurboPyApp:
             f"Acerca de {APP_NAME}",
             f"{APP_NAME} {APP_VERSION}\n\n"
             "Editor de desarrollo para Python con analizador de código y plugins.\n\n"
+            f"Programado por {AUTHOR}.\n\n"
             f"Plugins cargados: {plugins}", parent=self.root)
 
     # -- API pública usada por plugins --------------------------------------------
