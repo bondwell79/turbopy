@@ -88,7 +88,10 @@ class TurboPyAPI:
         return editor.get("1.0", "end-1c") if editor is not None else ""
 
     def current_file(self) -> Optional[str]:
-        return self._app.editor.current_path if self._app else None
+        if self._app is None:
+            return None
+        path = self._app.editor.current_path
+        return path if path and not path.startswith("<sin título") else None
 
     def get_cursor(self):
         editor = self.get_editor()
@@ -119,7 +122,7 @@ class TurboPyAPI:
         if self._app is None:
             return None
         path = self.current_file()
-        if not path:
+        if not path or not os.path.isfile(path):
             return None
         from . import analyzer
         return analyzer.analyze_file(path)

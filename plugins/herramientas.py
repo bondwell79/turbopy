@@ -91,7 +91,11 @@ def _resumen_fichero():
     """Muestra un resumen del fichero abierto en el editor."""
     fa = _api.analyze_current_file()
     if fa is None:
-        _api.messagebox("Herramientas", "No hay ningún fichero abierto.")
+        if _api.get_editor() is None:
+            mensaje = "No hay ningún fichero abierto."
+        else:
+            mensaje = "Guarda el fichero actual antes de analizarlo."
+        _api.messagebox("Herramientas", mensaje)
         return
     lineas = [f"Fichero: {fa.relpath}"]
     if fa.error:
