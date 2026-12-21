@@ -2418,7 +2418,6 @@ class TurboPyApp:
     def open_file(self, path: str):
         text = self.editor.open_file(path)
         text.focus_set()
-        self.refresh_analysis()
         self._set_window_title()
         self.log_status(f"Abierto: {os.path.basename(path)}")
         return text
