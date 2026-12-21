@@ -55,7 +55,8 @@ class _UsageVisitor(ast.NodeVisitor):
     def visit_Import(self, node):
         for alias in node.names:
             name = alias.asname or alias.name.split(".")[0]
-            self._bind(name, node.lineno, "importación", alias.name)
+            library = alias.name.split(".")[0]
+            self._bind(name, node.lineno, "librería", library)
 
     def visit_ImportFrom(self, node):
         if node.module == "__future__":
@@ -65,7 +66,10 @@ class _UsageVisitor(ast.NodeVisitor):
                 continue
             name = alias.asname or alias.name
             module = "." * node.level + (node.module or "")
-            self._bind(name, node.lineno, "importación", f"{module}.{alias.name}")
+            kind = "importación" if node.level else "librería"
+            description = (f"{module}.{alias.name}" if node.level
+                           else (node.module or alias.name).split(".")[0])
+            self._bind(name, node.lineno, kind, description)
             self.imported_names[name] = alias.name
 
     def visit_FunctionDef(self, node):
@@ -124,13 +128,28 @@ class _UsageVisitor(ast.NodeVisitor):
     def findings(self, relpath, project_used_names):
         results = []
         for scope in self.all_scopes:
+            library_bindings = {}
+            for name, binding in scope["bindings"].items():
+                if binding["kind"] == "librería":
+                    library_bindings.setdefault(binding["description"], []).append(name)
+            reported_libraries = set()
             for name, binding in scope["bindings"].items():
                 if binding["kind"] == "parámetro":
+                    continue
+                if binding["kind"] == "librería":
+                    library = binding["description"]
+                    if library in reported_libraries:
+                        continue
+                    reported_libraries.add(library)
+                    if any(imported_name in scope["used"]
+                           for imported_name in library_bindings[library]):
+                        continue
+                    results.append({"path": relpath, **binding})
                     continue
                 is_project_symbol = (
                     binding["kind"] in {"función", "clase"}
                     or (scope["name"] == ""
-                        and binding["kind"] != "importación"))
+                        and binding["kind"] not in {"importación", "librería"}))
                 used = project_used_names if is_project_symbol else scope["used"]
                 if name in used:
                     continue
@@ -185,7 +204,7 @@ def _analyze_project():
         file_findings = visitor.findings(relpath, project_used_names)
         if os.path.basename(path) == "__init__.py":
             file_findings = [item for item in file_findings
-                             if item["kind"] != "importación"]
+                             if item["kind"] not in {"importación", "librería"}]
         findings.extend(file_findings)
     return findings
 

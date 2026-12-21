@@ -404,13 +404,15 @@ def shutdown(api):
     _last_auto_sources.clear()
     if _binding_id:
         try:
-            api._app.root.unbind("<Control-space>", _binding_id)
+            api._app.root._unbind(
+                ("bind", "all", "<Control-space>"), _binding_id)
         except tk.TclError:
             pass
         _binding_id = None
     if _modified_binding_id:
         try:
-            api._app.root.unbind("<<Modified>>", _modified_binding_id)
+            api._app.root._unbind(
+                ("bind", "all", "<<Modified>>"), _modified_binding_id)
         except tk.TclError:
             pass
         _modified_binding_id = None

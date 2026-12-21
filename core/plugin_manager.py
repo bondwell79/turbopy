@@ -165,6 +165,7 @@ class PluginManager:
         self.api = TurboPyAPI(app)
         self.plugins: Dict[str, PluginInfo] = {}
         self.plugin_dirs: List[str] = list(plugin_dirs or [])
+        self._loading_info: Optional[PluginInfo] = None
 
     def add_plugin_dir(self, path: str) -> None:
         if path not in self.plugin_dirs:
@@ -189,6 +190,7 @@ class PluginManager:
             return self.plugins[name]
 
         info = PluginInfo(name=name, path=path)
+        self._loading_info = info
         try:
             spec = importlib.util.spec_from_file_location(f"turbopy_plugin_{name}", path)
             module = importlib.util.module_from_spec(spec)
@@ -210,6 +212,10 @@ class PluginManager:
         except Exception as exc:
             info.error = f"{type(exc).__name__}: {exc}"
             info.error += "\n" + traceback.format_exc(limit=3)
+            info.menu_entries.clear()
+            info.commands.clear()
+        finally:
+            self._loading_info = None
         self.plugins[name] = self.api._app._on_plugin_loaded(name, info) \
             if self.api._app else info
         return self.plugins[name]

@@ -150,6 +150,7 @@ class PythonText(tk.Text):
             borderwidth=0, takefocus=0)
         self._gutter_foreground = "#8a8a8a"
         self._line_number_after_id = None
+        self._highlight_after_id = None
         self._updating = False
 
         self.tag_configure("sel", background="#add6ff")
@@ -383,7 +384,17 @@ class PythonText(tk.Text):
 
     # -- resaltado ------------------------------------------------------------
     def highlight_async(self):
-        self.after_idle(self.highlight)
+        if self._highlight_after_id is not None:
+            try:
+                self.after_cancel(self._highlight_after_id)
+            except tk.TclError:
+                pass
+        self._highlight_after_id = self.after(
+            10_000, self._run_scheduled_highlight)
+
+    def _run_scheduled_highlight(self):
+        self._highlight_after_id = None
+        self.highlight()
 
     def highlight(self):
         if self._updating:
@@ -660,7 +671,9 @@ class NotebookEditor(ttk.Frame):
 
     def open_diagram(self, title: str) -> tk.Canvas:
         page = ttk.Frame(self.nb)
-        canvas = tk.Canvas(page, background="#f7f8fa", highlightthickness=0)
+        palette = self.app._palette()
+        background = "#292b2e" if palette["mode"] == "noche" else "#f7f8fa"
+        canvas = tk.Canvas(page, background=background, highlightthickness=0)
         xscroll = ttk.Scrollbar(page, orient="horizontal", command=canvas.xview)
         yscroll = ttk.Scrollbar(page, orient="vertical", command=canvas.yview)
         canvas.configure(xscrollcommand=xscroll.set, yscrollcommand=yscroll.set)
@@ -947,7 +960,7 @@ class AnalysisPanel(ttk.Frame):
         # -- árbol del proyecto --
         tree_frame = ttk.Frame(paned)
         self.tree = ttk.Treeview(tree_frame, selectmode="browse")
-        self.tree.heading("#0", text="Proyecto")
+        self.tree.heading("#0", text="Explorador del Proyecto")
         vsb = ttk.Scrollbar(tree_frame, orient="vertical",
                             command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
@@ -1253,6 +1266,7 @@ class AnalysisPanel(ttk.Frame):
     def _draw_connections_canvas(self, canvas, target, layers, edges):
         import tkinter.font as tkfont
 
+        dark = self.app._palette()["mode"] == "noche"
         box_width = 280
         text_width = box_width - 24
         gap = 44
@@ -1302,15 +1316,22 @@ class AnalysisPanel(ttk.Frame):
         def add_function(fn, x, y, key, level):
             height = card_height(fn)
             tag = f"function-node-{key}"
-            fill, outline = ("#fff3d6", "#bd8a29") if level == 0 else (
-                ("#f0edff", "#8474b8") if level < 0 else ("#e9f5f2", "#539484"))
+            if dark:
+                fill, outline = (("#493b25", "#d6ad61") if level == 0 else
+                                 (("#38334d", "#b3a5ed") if level < 0 else
+                                  ("#29443e", "#76c9b3")))
+                text_color = "#f0f0f0"
+            else:
+                fill, outline = ("#fff3d6", "#bd8a29") if level == 0 else (
+                    ("#f0edff", "#8474b8") if level < 0 else ("#e9f5f2", "#539484"))
+                text_color = "#202938"
             canvas.create_rectangle(
                 x, y, x + box_width, y + height, fill=fill,
                 outline=outline, width=2, tags=("diagram-node", tag))
             canvas.create_text(
                 x + box_width / 2, y + height / 2,
                 text="\n".join(card_lines(fn)), width=text_width,
-                justify="center", fill="#202938",
+                justify="center", fill=text_color,
                 font=card_font, tags=("diagram-node", tag))
             positions[key] = (x, y, box_width, height)
             path = os.path.join(self.app.project_path, fn.filename)
@@ -1332,7 +1353,8 @@ class AnalysisPanel(ttk.Frame):
                                                  else "llamadas siguientes"))
             canvas.create_text(
                 column_x[level] + box_width / 2, 30, text=heading,
-                fill="#485568", font=relation_font, tags=("diagram-heading",))
+                fill="#c7d0de" if dark else "#485568",
+                font=relation_font, tags=("diagram-heading",))
             current_y = target_y if level == 0 else top
             for fn in nodes:
                 key = id(fn)
@@ -1351,7 +1373,8 @@ class AnalysisPanel(ttk.Frame):
                 middle_x = (source_x + destination_x) / 2
                 points = (source_x, source_y, middle_x, source_y,
                           middle_x, destination_y, destination_x, destination_y)
-            canvas.create_line(*points, fill="#68758a", width=2,
+            canvas.create_line(*points,
+                               fill="#a9b5c8" if dark else "#68758a", width=2,
                                arrow=tk.LAST, smooth=True, stipple="gray50",
                                tags=("diagram-edge",))
             label_x = (source_x + destination_x) / 2
@@ -1367,9 +1390,11 @@ class AnalysisPanel(ttk.Frame):
             canvas.create_rectangle(
                 label_x - label_width / 2, label_y - label_height / 2,
                 label_x + label_width / 2, label_y + label_height / 2,
-                fill="#f7f8fa", outline="", tags=("diagram-edge-label",))
+                fill="#373b42" if dark else "#f7f8fa", outline="",
+                tags=("diagram-edge-label",))
             canvas.create_text(
-                label_x, label_y, text=label_text, fill="#45546b",
+                label_x, label_y, text=label_text,
+                fill="#e2e7ef" if dark else "#45546b",
                 font=relation_font, width=310, justify="center",
                 tags=("diagram-edge-label",))
 
@@ -1734,6 +1759,11 @@ class ProjectSearchDialog(tk.Toplevel):
         ttk.Button(top, text="Buscar", command=self.run_search).pack(side="left")
 
         self.results = tk.Listbox(frm, font=("Consolas", 9))
+        palette = app._palette()
+        self.results.configure(
+            background=palette["surface"], foreground=palette["fg"],
+            selectbackground=palette["selection"],
+            selectforeground=palette["fg"])
         self.results.pack(fill="both", expand=True, pady=6)
         self.results.bind("<ButtonRelease-1>", self.open_result)
         self.results.bind("<Return>", self.open_result)
@@ -2007,6 +2037,57 @@ class ConfigurationDialog(tk.Toplevel):
             **paths)
 
 
+class PluginManagerDialog(tk.Toplevel):
+    """Activa o desactiva plugins sin modificar sus archivos."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.title("Gestionar plugins")
+        self.transient(master)
+        self.resizable(False, False)
+
+        frame = ttk.Frame(self, padding=12)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Plugins disponibles:").pack(anchor="w")
+
+        self.enabled_vars = {}
+        self.status_vars = {}
+        for name in sorted(app._known_plugin_paths, key=str.casefold):
+            row = ttk.Frame(frame)
+            row.pack(fill="x", pady=(6, 0))
+            enabled = name not in app.settings["disabled_plugins"]
+            variable = tk.BooleanVar(value=enabled)
+            status = tk.StringVar(value=self._status(name))
+            self.enabled_vars[name] = variable
+            self.status_vars[name] = status
+            ttk.Checkbutton(
+                row, text=name, variable=variable,
+                command=lambda plugin=name: self._toggle(plugin)).pack(
+                    side="left", anchor="w")
+            ttk.Label(row, textvariable=status).pack(side="right", padx=(16, 0))
+
+        if not self.enabled_vars:
+            ttk.Label(frame, text="No se encontraron plugins.").pack(
+                anchor="w", pady=(8, 0))
+
+        ttk.Button(frame, text="Cerrar", command=self.destroy).pack(
+            anchor="e", pady=(12, 0))
+        app._center_popup(self)
+
+    def _status(self, name):
+        info = self.app.plugin_manager.plugins.get(name)
+        if info is not None:
+            return "Error al cargar" if info.error else "Activo"
+        return "Desactivado"
+
+    def _toggle(self, name):
+        enabled = self.enabled_vars[name].get()
+        if not self.app.set_plugin_enabled(name, enabled):
+            self.enabled_vars[name].set(not enabled)
+        self.status_vars[name].set(self._status(name))
+
+
 # ---------------------------------------------------------------------------
 # Aplicación
 # ---------------------------------------------------------------------------
@@ -2037,7 +2118,7 @@ class TurboPyApp:
         self.libraries_dir = self.settings["libraries_dir"]
         self.plugin_dir = self.settings["plugin_dir"]
         self._last_search_term = ""
-        self._plugin_items: list[tuple] = []
+        self._known_plugin_paths: dict[str, str] = {}
         self._running_processes: set = set()
         self._project_windows: dict[tk.Toplevel, object] = {}
 
@@ -2109,6 +2190,7 @@ class TurboPyApp:
             "libraries_dir": LIBRARIES_DIR,
             "plugin_dir": os.path.join(
                 os.path.expanduser("~"), f".{APP_NAME}", "plugins"),
+            "disabled_plugins": [],
             "window_geometry": "",
             "window_maximized": True,
             "window_state_saved": False,
@@ -2125,6 +2207,12 @@ class TurboPyApp:
                     settings[key] = stored[key]
         except (OSError, ValueError, TypeError):
             pass
+        disabled_plugins = settings["disabled_plugins"]
+        if not isinstance(disabled_plugins, list):
+            disabled_plugins = []
+        settings["disabled_plugins"] = list(dict.fromkeys(
+            name for name in disabled_plugins
+            if isinstance(name, str) and name.strip()))
         for key, low, high in (("ui_font_size", 8, 18),
                                ("editor_font_size", 8, 28)):
             try:
@@ -2544,6 +2632,9 @@ class TurboPyApp:
                                 command=self.reload_plugins)
         self.plugin_menu.add_command(label="Cargar plugin desde fichero…",
                                 command=self.load_plugin_dialog)
+        self.plugin_menu.add_separator()
+        self.plugin_menu.add_command(label="Gestionar plugins…",
+                                     command=self.manage_plugins)
         menubar.add_cascade(label="Plugins", menu=self.plugin_menu)
 
         help_menu = tk.Menu(menubar, tearoff=0)
@@ -2656,7 +2747,6 @@ class TurboPyApp:
     # -- comandos de ficheros ----------------------------------------------------
     def new_file(self):
         text = self.editor.new_file()
-        text.highlight()
         self._set_window_title()
 
     def open_file_dialog(self):
@@ -3052,7 +3142,6 @@ class TurboPyApp:
             self.font_size = max(8, min(28, self.font_size + direction))
         for text in self.editor.pages.values():
             text.set_font_size(self.font_size)
-            text.highlight()
         self.settings["editor_font_size"] = self.font_size
         self._save_settings()
         self.log_status(f"Tamaño de fuente: {self.font_size}")
@@ -3090,7 +3179,6 @@ class TurboPyApp:
         ed = self.editor.current()
         if ed is not None:
             ed.focus_set()
-            ed.highlight()
         self.update_cursor_position()
 
     def editor_modified_changed(self):
@@ -3141,42 +3229,95 @@ class TurboPyApp:
 
     # -- plugins -------------------------------------------------------------------
     def _load_plugins(self):
-        for path in self.plugin_manager.discover():
-            info = self.plugin_manager.load_file(path)
-            self._register_plugin_ui(info)
+        paths = self.plugin_manager.discover()
+        self._known_plugin_paths = {}
+        for path in paths:
+            name = os.path.splitext(os.path.basename(path))[0]
+            self._known_plugin_paths.setdefault(name, path)
+        disabled = set(self.settings["disabled_plugins"])
+        for path in paths:
+            name = os.path.splitext(os.path.basename(path))[0]
+            if name in disabled:
+                continue
+            self.plugin_manager.load_file(path)
         for name, info in self.plugin_manager.plugins.items():
             if info.error:
                 self.log_status(f"Plugin «{name}» falló: {info.error.splitlines()[0]}")
+        self._rebuild_plugin_menu()
 
     def _register_plugin_ui(self, info):
-        """Añade las entradas de menú/comandos que registró el plugin."""
-        for label, callback in info.menu_entries:
-            self.plugin_menu.add_separator()
-            self.plugin_menu.add_command(label=label, command=callback)
-            self._plugin_items.append((label, callback))
-        for cname, cb in info.commands.items():
-            self._plugin_items.append((cname, cb))
+        """Reconstruye el menú con los elementos de plugins cargados."""
+        self._rebuild_plugin_menu()
+
+    def _rebuild_plugin_menu(self):
+        last = self.plugin_menu.index("end")
+        while last is not None and last >= 4:
+            self.plugin_menu.delete(last)
+            last = self.plugin_menu.index("end")
+        for info in self.plugin_manager.plugins.values():
+            if info.error:
+                continue
+            for label, callback in info.menu_entries:
+                self.plugin_menu.add_separator()
+                self.plugin_menu.add_command(
+                    label=f"[plugin] {label}", command=callback)
 
     def register_plugin_menu_item(self, label: str, callback):
-        self.plugin_menu.add_separator()
-        self.plugin_menu.add_command(label=f"[plugin] {label}", command=callback)
-        self._plugin_items.append((label, callback))
+        info = self.plugin_manager._loading_info
+        if info is None:
+            module_name = getattr(callback, "__module__", "")
+            prefix = "turbopy_plugin_"
+            if module_name.startswith(prefix):
+                info = self.plugin_manager.plugins.get(module_name[len(prefix):])
+        if info is not None:
+            info.menu_entries.append((label, callback))
+            if self.plugin_manager._loading_info is None:
+                self._rebuild_plugin_menu()
 
     def register_plugin_command(self, name: str, callback):
-        self._plugin_items.append((name, callback))
+        info = self.plugin_manager._loading_info
+        if info is None:
+            module_name = getattr(callback, "__module__", "")
+            prefix = "turbopy_plugin_"
+            if module_name.startswith(prefix):
+                info = self.plugin_manager.plugins.get(module_name[len(prefix):])
+        if info is not None:
+            info.commands[name] = callback
+
+    def manage_plugins(self):
+        for path in self.plugin_manager.discover():
+            name = os.path.splitext(os.path.basename(path))[0]
+            self._known_plugin_paths.setdefault(name, path)
+        for name, info in self.plugin_manager.plugins.items():
+            self._known_plugin_paths.setdefault(name, info.path)
+        PluginManagerDialog(self.root, self)
+
+    def set_plugin_enabled(self, name: str, enabled: bool) -> bool:
+        disabled = set(self.settings["disabled_plugins"])
+        if enabled:
+            path = self._known_plugin_paths.get(name)
+            if name not in self.plugin_manager.plugins:
+                if not path or not os.path.isfile(path):
+                    messagebox.showerror(
+                        "Plugins", f"No se encuentra el plugin «{name}».",
+                        parent=self.root)
+                    return False
+                self.plugin_manager.load_file(path)
+            disabled.discard(name)
+        else:
+            self.plugin_manager.unload(name)
+            disabled.add(name)
+
+        self.settings["disabled_plugins"] = sorted(disabled, key=str.casefold)
+        self._save_settings()
+        self._rebuild_plugin_menu()
+        self.log_status(f"Plugin «{name}» {'activado' if enabled else 'desactivado'}")
+        return True
 
     def reload_plugins(self):
         for name in list(self.plugin_manager.plugins):
             self.plugin_manager.unload(name)
-        self._plugin_items.clear()
-        last = self.plugin_menu.index("end")
-        while last is not None and last >= 2:
-            self.plugin_menu.delete(last)
-            last = self.plugin_menu.index("end")
-        # reconstruir menú de plugins
-        for path in self.plugin_manager.discover():
-            info = self.plugin_manager.load_file(path)
-            self._register_plugin_ui(info)
+        self._load_plugins()
         self.log_status(f"Plugins recargados: {len(self.plugin_manager.plugins)}")
 
     def load_plugin_dialog(self):
@@ -3185,7 +3326,13 @@ class TurboPyApp:
             parent=self.root)
         if not path:
             return
+        name = os.path.splitext(os.path.basename(path))[0]
+        self._known_plugin_paths[name] = path
         info = self.plugin_manager.load_file(path)
+        disabled = set(self.settings["disabled_plugins"])
+        disabled.discard(info.name)
+        self.settings["disabled_plugins"] = sorted(disabled, key=str.casefold)
+        self._save_settings()
         self._register_plugin_ui(info)
         if info.error:
             messagebox.showerror(APP_NAME, f"Error al cargar el plugin:\n{info.error}",

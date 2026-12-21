@@ -122,9 +122,9 @@ Plugins de ejemplo incluidos:
   Los ajustes, incluida la clave API, se guardan en `~/.turbopy/llms.json`.
 - `plugins/findwrongs.py`: comprueba la sintaxis mientras se escribe y marca
   en rojo la línea con errores de sintaxis o compilación.
-- `plugins/codigo_muerto.py`: detecta posibles funciones, clases, importaciones
-  y variables sin referencias; las resalta en el árbol del proyecto y permite
-  saltar a la línea del hallazgo.
+- `plugins/codigo_muerto.py`: detecta posibles funciones, clases, librerías
+  importadas y variables sin referencias; las resalta en el árbol del proyecto
+  y permite saltar a la línea del hallazgo.
 
 ## Estructura
 
