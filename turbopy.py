@@ -145,12 +145,11 @@ class PythonText(tk.Text):
             }.items()
         }
         self.configure(font=self._fonts["normal"])
-        self._line_numbers = tk.Text(master, width=4, padx=6, pady=2,
-                                     background="#f3f3f3", foreground="#8a8a8a",
-                                     font=self._fonts["normal"], takefocus=0,
-                                     border=0, state="disabled",
-                                     highlightthickness=0, wrap="none")
-        self._line_number_state = None
+        self._line_numbers = tk.Canvas(
+            master, width=48, background="#f3f3f3", highlightthickness=0,
+            borderwidth=0, takefocus=0)
+        self._gutter_foreground = "#8a8a8a"
+        self._line_number_after_id = None
         self._updating = False
 
         self.tag_configure("sel", background="#add6ff")
@@ -173,7 +172,6 @@ class PythonText(tk.Text):
                        xscrollcommand=hsb.set)
         self._vsb = vsb
 
-        self._line_numbers.configure(yscrollcommand=None)
         self._line_numbers.grid(in_=master, row=0, column=0, sticky="ns")
         self.grid(in_=master, row=0, column=1, sticky="nsew")
         vsb.grid(in_=master, row=0, column=2, sticky="ns")
@@ -186,6 +184,9 @@ class PythonText(tk.Text):
         self.bind("<MouseWheel>", self._on_wheel)          # Windows
         self.bind("<Button-4>", self._on_wheel_linux)      # Linux
         self.bind("<Button-5>", self._on_wheel_linux)
+        self.bind("<Configure>", self._on_editor_configure, add="+")
+        self._line_numbers.bind("<Configure>", self._on_gutter_configure,
+                                add="+")
         self.bind("<Control-z>", self._undo, add="+")
         self.bind("<Control-y>", self._redo, add="+")
         self.bind("<Control-Shift-Z>", self._redo, add="+")
@@ -197,7 +198,7 @@ class PythonText(tk.Text):
         """Cambia el tamaño de fuente del editor y sus números de línea."""
         for font in self._fonts.values():
             font.configure(size=size)
-        self._refresh_line_numbers()
+        self._schedule_line_numbers()
 
     def set_font_family(self, family: str):
         """Cambia la familia tipográfica del editor."""
@@ -210,9 +211,8 @@ class PythonText(tk.Text):
                        foreground=palette["editor_fg"],
                        insertbackground=palette["editor_fg"],
                        selectbackground=palette["selection"])
-        self._line_numbers.configure(
-            background=palette["gutter_bg"],
-            foreground=palette["gutter_fg"])
+        self._line_numbers.configure(background=palette["gutter_bg"])
+        self._gutter_foreground = palette["gutter_fg"]
         self.tag_configure("sel", background=palette["selection"])
         self.tag_configure("search-match", background=palette["search_match"],
                            foreground=palette["editor_fg"])
@@ -251,56 +251,55 @@ class PythonText(tk.Text):
         self.focus_set()
 
     # -- números de línea ---------------------------------------------------
-    @staticmethod
-    def _parse_frac(value):
-        """Convierte el valor de posición en float.
-
-        Tk puede pasar un float, un string suelto ("0.5") o incluso la
-        pareja completa "primero último" ("0.5 0.6"); en este último caso
-        se toma el primer valor.
-        """
-        if value is None:
-            return 0.0
-        text = str(value).split()[0] if str(value).split() else "0"
-        try:
-            return float(text)
-        except (TypeError, ValueError):
-            return 0.0
-
     def _refresh_line_numbers(self):
-        """Mantiene el margen completo y sincroniza su posición vertical."""
-        first_f = self._parse_frac(self.yview()[0])
-        content = self.get("1.0", "end-1c")
-        total = content.count("\n") + 1
-        current_line = self._current_line() if self._dirty else None
-        state = (total, self._dirty, current_line)
-        previous = self._line_number_state
-        if previous is None or previous[:2] != state[:2]:
-            self._line_numbers.configure(width=max(4, len(str(total))) + 2)
-            lines = []
-            for i in range(1, total + 1):
-                marker = " ●" if self._dirty and i == current_line else ""
-                lines.append(f"{i:>4}{marker}")
-            self._line_numbers.configure(state="normal")
-            self._line_numbers.delete("1.0", "end")
-            self._line_numbers.insert("1.0", "\n".join(lines))
-            self._line_numbers.configure(state="disabled")
-        elif state != previous and self._dirty:
-            self._line_numbers.configure(state="normal")
-            for line in {previous[2], current_line}:
-                if line is not None and 1 <= line <= total:
-                    self._line_numbers.delete(f"{line}.0", f"{line}.end")
-                    marker = " ●" if line == current_line else ""
-                    self._line_numbers.insert(f"{line}.0", f"{line:>4}{marker}")
-            self._line_numbers.configure(state="disabled")
-        self._line_number_state = state
-        self._line_numbers.yview_moveto(first_f)
+        """Dibuja los números sobre las coordenadas reales de cada línea."""
+        gutter = self._line_numbers
+        gutter.delete("all")
+        try:
+            total = int(self.index("end-1c").split(".")[0])
+            digits = len(str(total))
+            marker_width = self._fonts["normal"].measure("  ●")
+            width = self._fonts["normal"].measure("9" * digits) + marker_width + 14
+            if int(gutter.cget("width")) != width:
+                gutter.configure(width=width)
+
+            first_line = int(self.index("@0,0").split(".")[0])
+            current_line = self._current_line() if self._dirty else None
+            height = gutter.winfo_height()
+            ascent = self._fonts["normal"].metrics("ascent")
+            for line in range(first_line, total + 1):
+                info = self.dlineinfo(f"{line}.0")
+                if info is None:
+                    break
+                _x, y, _line_width, _line_height, baseline = info
+                if y >= height:
+                    break
+                text = f"{line:>{digits}}"
+                if line == current_line:
+                    text += "  ●"
+                gutter.create_text(
+                    width - 7, y + baseline - ascent, text=text,
+                    anchor="ne", fill=self._gutter_foreground,
+                    font=self._fonts["normal"])
+        except tk.TclError:
+            # El widget puede no estar mapeado todavía durante la apertura.
+            return
 
     def _schedule_line_numbers(self):
-        """Garantiza que los números de línea se dibujen aunque el widget
-        todavía no estuviera mapeado (el Text sin mapear no renderiza)."""
-        self.after_idle(self._refresh_line_numbers)
-        self.after(80, self._refresh_line_numbers)
+        """Agrupa redibujados tras cambios de texto o desplazamiento."""
+        if self._line_number_after_id is None:
+            self._line_number_after_id = self.after_idle(
+                self._refresh_scheduled_line_numbers)
+
+    def _refresh_scheduled_line_numbers(self):
+        self._line_number_after_id = None
+        self._refresh_line_numbers()
+
+    def _on_editor_configure(self, event=None):
+        self._schedule_line_numbers()
+
+    def _on_gutter_configure(self, event=None):
+        self._schedule_line_numbers()
 
     def _current_line(self) -> int:
         try:
@@ -311,13 +310,10 @@ class PythonText(tk.Text):
     def _on_yscroll(self, first, last):
         self._schedule_line_numbers()
         self._y_scrollbar_cmd(first, last)
-        # sincronizar la posición vertical de la barra de números
-        frac = self._parse_frac(first)
-        self._line_numbers.yview_moveto(frac)
 
     def _on_vscroll(self, *args):
         """Callback de la scrollbar vertical: redibuja números y delega."""
-        self._refresh_line_numbers()
+        self._schedule_line_numbers()
         return self._y_scrollbar_cmd(*args)
 
     def set_yscrollcommand(self, cmd):
@@ -344,6 +340,7 @@ class PythonText(tk.Text):
             return
         self.edit_modified(False)
         self._dirty = self.get("1.0", "end-1c") != self._saved_content
+        self._schedule_line_numbers()
         self.highlight_async()
         self.app.editor_modified_changed()
 
@@ -382,6 +379,7 @@ class PythonText(tk.Text):
             self._highlight_source(content)
         finally:
             self._updating = False
+            self._schedule_line_numbers()
 
     def _highlight_source(self, content):
         pos = 0
@@ -854,13 +852,16 @@ class AnalysisPanel(ttk.Frame):
         # -- detalle de la función --
         detail_frame = ttk.LabelFrame(paned, text="Detalle de la función/bloque")
         self.detail = tk.Text(detail_frame, height=12, wrap="word",
-                              state="disabled", font=("Segoe UI", 9))
+                              state="disabled", font=("Segoe UI", 9),
+                              padx=12, pady=12, borderwidth=0,
+                              highlightthickness=0, spacing1=2, spacing3=3)
         dscroll = ttk.Scrollbar(detail_frame, orient="vertical",
                                 command=self.detail.yview)
         self.detail.configure(yscrollcommand=dscroll.set)
         self.detail.pack(side="left", fill="both", expand=True)
         dscroll.pack(side="right", fill="y")
         paned.add(detail_frame, weight=2)
+        self.apply_detail_theme(app._palette())
 
         self._nodes: dict[str, tuple] = {}
 
@@ -927,8 +928,42 @@ class AnalysisPanel(ttk.Frame):
     def _show_placeholder(self, message: str):
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
-        self.detail.insert("1.0", message)
+        self.detail.insert("1.0", message, "detail-empty")
         self.detail.configure(state="disabled")
+
+    def apply_detail_theme(self, palette):
+        dark = palette["mode"] == "noche"
+        accent = "#70b7e5" if dark else "#1769aa"
+        muted = "#a4a9b0" if dark else "#68717c"
+        code_bg = "#202b34" if dark else "#f1f5f9"
+        self.detail.configure(background=palette["surface"],
+                              foreground=palette["fg"],
+                              insertbackground=palette["fg"],
+                              selectbackground=palette["selection"])
+        self.detail.tag_configure(
+            "detail-eyebrow", foreground=accent,
+            font=(self.app.ui_font_family, max(8, self.app.ui_font_size - 1), "bold"),
+            spacing3=4)
+        self.detail.tag_configure(
+            "detail-title", foreground=palette["fg"],
+            font=(self.app.ui_font_family, self.app.ui_font_size + 4, "bold"),
+            spacing3=7)
+        self.detail.tag_configure(
+            "detail-signature", foreground=accent, background=code_bg,
+            font=(self.app.editor_font_family, max(9, self.app.ui_font_size), "bold"),
+            lmargin1=8, lmargin2=8, rmargin=8, spacing1=5, spacing3=8)
+        self.detail.tag_configure(
+            "detail-label", foreground=muted,
+            font=(self.app.ui_font_family, self.app.ui_font_size, "bold"))
+        self.detail.tag_configure("detail-value", foreground=palette["fg"])
+        self.detail.tag_configure(
+            "detail-section", foreground=accent,
+            font=(self.app.ui_font_family, max(8, self.app.ui_font_size - 1), "bold"),
+            spacing1=8, spacing3=3)
+        self.detail.tag_configure("detail-body", foreground=palette["fg"],
+                                  lmargin1=2, lmargin2=2, spacing3=4)
+        self.detail.tag_configure("detail-empty", foreground=muted,
+                                  font=(self.app.ui_font_family, self.app.ui_font_size))
 
     # -- selección ------------------------------------------------------------
     def _expand_all_branches(self):
@@ -1183,24 +1218,24 @@ class AnalysisPanel(ttk.Frame):
             self.app.open_file(os.path.join(self.app.project_path, data[0]))
 
     def _show_function(self, fn: analyzer.FunctionInfo):
-        lines = []
-        title = f"{'async def ' if fn.is_async else 'def '}{fn.qualified_name}"
-        lines.append(title)
-        lines.append("─" * 48)
-        lines.append(f"Fichero:   {fn.filename}  (líneas {fn.lineno}–{fn.end_lineno})")
-        lines.append(f"Tipo:      {fn.kind}" + ("  [asíncrona]" if fn.is_async else ""))
-        lines.append(f"Argumentos: {', '.join(fn.args) if fn.args else '(ninguno)'}")
-        lines.append(f"Docstring: {fn.docstring or '(sin docstring)'}")
-        lines.append(f"Complejidad estimada: {fn.complexity} "
-                     f"· sentencias: {fn.statements} · devuelve valor: {'sí' if fn.returns else 'no'}")
+        facts = [
+            ("Archivo", fn.filename),
+            ("Líneas", f"{fn.lineno}–{fn.end_lineno}"),
+            ("Complejidad", str(fn.complexity)),
+            ("Sentencias", str(fn.statements)),
+            ("Devuelve", "Sí" if fn.returns else "No"),
+        ]
+        sections = [("Qué hace", analyzer.describe_function(fn))]
+        if fn.docstring:
+            sections.append(("Docstring", fn.docstring))
+        if fn.args:
+            sections.append(("Argumentos", ", ".join(fn.args)))
         if fn.categories:
-            lines.append("Categorías: " + ", ".join(fn.categories))
+            sections.append(("Categorías", " · ".join(fn.categories)))
         if fn.calls:
-            lines.append("Llama a: " + ", ".join(fn.calls[:12]))
-        lines.append("")
-        lines.append("¿Qué hace?")
-        lines.append("  " + analyzer.describe_function(fn))
-        self._set_detail("\n".join(lines))
+            sections.append(("Llamadas", " · ".join(fn.calls[:12])))
+        eyebrow = fn.kind.upper() + (" ASÍNCRONA" if fn.is_async else "")
+        self._set_detail(fn.qualified_name, eyebrow, fn.signature, facts, sections)
 
     def _show_class(self, relpath: str, class_name: str):
         fa = self._find_file(relpath)
@@ -1210,15 +1245,17 @@ class AnalysisPanel(ttk.Frame):
         if cls is None:
             return
         methods = [f for f in fa.functions if f.parent == class_name]
-        lines = [f"class {class_name}", "─" * 48,
-                 f"Fichero: {cls.filename}  (líneas {cls.lineno}–{cls.end_lineno})"]
+        facts = [("Archivo", cls.filename),
+                 ("Líneas", f"{cls.lineno}–{cls.end_lineno}")]
+        sections = []
         if cls.bases:
-            lines.append("Herencia: " + ", ".join(cls.bases))
-        lines.append(f"Docstring: {cls.docstring or '(sin docstring)'}")
-        lines.append(f"Métodos: {len(methods)}")
+            sections.append(("Hereda de", ", ".join(cls.bases)))
+        if cls.docstring:
+            sections.append(("Docstring", cls.docstring))
+        facts.append(("Métodos", str(len(methods))))
         for m in methods:
-            lines.append(f"  · {m.name}({', '.join(m.args)})  -> {analyzer.describe_function(m)}")
-        self._set_detail("\n".join(lines))
+            sections.append((m.name, f"{m.signature}  ·  {analyzer.describe_function(m)}"))
+        self._set_detail(class_name, "CLASE", f"class {class_name}", facts, sections)
 
     def _show_library(self, name: str):
         pa = self.project_analysis
@@ -1227,12 +1264,10 @@ class AnalysisPanel(ttk.Frame):
         tipo = "librería estándar" if analyzer.standard_library_usage(name) \
             else "externa o propia del proyecto"
         files = pa.library_files.get(name, [])
-        lines = [f"import {name}", "─" * 48,
-                 f"Tipo: {tipo}",
-                 f"Usos: {pa.libraries[name]} en {len(set(files))} fichero(s)",
-                 "Ficheros que la importan:"]
-        lines.extend(f"  · {f}" for f in sorted(set(files)))
-        self._set_detail("\n".join(lines))
+        facts = [("Tipo", tipo),
+                 ("Usos", f"{pa.libraries[name]} en {len(set(files))} fichero(s)")]
+        sections = [("Ficheros que la importan", "\n".join(sorted(set(files))))]
+        self._set_detail(name, "Librería", f"import {name}", facts, sections)
 
     def _show_block(self, relpath: str, lineno: int):
         fa = self._find_file(relpath)
@@ -1241,10 +1276,10 @@ class AnalysisPanel(ttk.Frame):
         blk = next((f for f in fa.blocks if f.lineno == lineno), None)
         if blk is None:
             return
-        lines = [f"if {blk.name}:", "─" * 48,
-                 f"Fichero: {blk.filename}  (línea {blk.lineno})",
-                 analyzer.describe_function(blk)]
-        self._set_detail("\n".join(lines))
+        facts = [("Archivo", blk.filename), ("Línea", str(blk.lineno))]
+        sections = [("Qué hace", analyzer.describe_function(blk))]
+        self._set_detail(blk.name, "BLOQUE CONDICIONAL", blk.signature,
+                         facts, sections)
 
     def _find_file(self, relpath):
         if self.project_analysis is None:
@@ -1252,10 +1287,23 @@ class AnalysisPanel(ttk.Frame):
         return next((f for f in self.project_analysis.files
                      if f.relpath == relpath), None)
 
-    def _set_detail(self, text: str):
+    def _set_detail(self, title: str, eyebrow: str = "", signature: str = "",
+                    facts=(), sections=()):
         self.detail.configure(state="normal")
         self.detail.delete("1.0", "end")
-        self.detail.insert("1.0", text)
+        if eyebrow:
+            self.detail.insert("end", eyebrow + "\n", "detail-eyebrow")
+        self.detail.insert("end", title + "\n", "detail-title")
+        if signature:
+            self.detail.insert("end", signature + "\n", "detail-signature")
+        for label, value in facts:
+            self.detail.insert("end", label + "  ", "detail-label")
+            self.detail.insert("end", value + "\n", "detail-value")
+        for heading, body in sections:
+            self.detail.insert("end", "\n" + heading.upper() + "\n",
+                               "detail-section")
+            self.detail.insert("end", body.strip() + "\n", "detail-body")
+        self.detail.yview_moveto(0)
         self.detail.configure(state="disabled")
 
     # -- exportación ------------------------------------------------------------
@@ -2109,6 +2157,8 @@ class TurboPyApp:
             editor.set_font_family(self.editor_font_family)
             editor.set_font_size(self.font_size)
             editor.apply_theme(palette)
+        if hasattr(self, "analysis_panel"):
+            self.analysis_panel.apply_detail_theme(palette)
 
     def _plugin_dirs(self) -> list[str]:
         here = os.path.dirname(os.path.abspath(__file__))
@@ -2659,10 +2709,6 @@ class TurboPyApp:
         ed._refresh_line_numbers()
         ed._schedule_line_numbers()
         self.update_cursor_position()
-        try:
-            ed._line_numbers.yview_moveto(ed.yview()[0])
-        except tk.TclError:
-            pass
 
     def _undo(self):
         ed = self.editor.current()
