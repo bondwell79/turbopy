@@ -626,6 +626,27 @@ def standard_library_usage(name: str) -> bool:
     return name in _STDLIB_MODULES
 
 
+def project_modules(pa: ProjectAnalysis) -> Set[str]:
+    """Devuelve los módulos de nivel superior que pertenecen al proyecto."""
+    modules = set()
+    for fa in pa.files:
+        parts = fa.relpath.replace("\\", "/").split("/")
+        if len(parts) == 1:
+            name, suffix = os.path.splitext(parts[0])
+            if suffix.lower() in PY_SUFFIXES and name != "__init__":
+                modules.add(name)
+        else:
+            modules.add(parts[0])
+    return modules
+
+
+def external_libraries(pa: ProjectAnalysis) -> Set[str]:
+    """Devuelve imports externos, excluyendo stdlib y módulos del proyecto."""
+    local_modules = project_modules(pa)
+    return {name for name in pa.libraries
+            if not standard_library_usage(name) and name not in local_modules}
+
+
 def tree_text(pa: ProjectAnalysis) -> str:
     """Representación textual del árbol (útil en modo CLI / informes)."""
     lines: List[str] = [f"Proyecto: {pa.root}"]

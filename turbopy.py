@@ -1531,8 +1531,12 @@ class AnalysisPanel(ttk.Frame):
         pa = self.project_analysis
         if pa is None or name not in pa.libraries:
             return
-        tipo = "librería estándar" if analyzer.standard_library_usage(name) \
-            else "externa o propia del proyecto"
+        if analyzer.standard_library_usage(name):
+            tipo = "librería estándar"
+        elif name in analyzer.project_modules(pa):
+            tipo = "módulo propio del proyecto"
+        else:
+            tipo = "librería externa"
         files = pa.library_files.get(name, [])
         facts = [("Tipo", tipo),
                  ("Usos", f"{pa.libraries[name]} en {len(set(files))} fichero(s)")]
@@ -2960,6 +2964,9 @@ class TurboPyApp:
                                      parent=self.root)
                 return
 
+        external_modules = sorted(
+            analyzer.external_libraries(analyzer.analyze_project(project))
+        )
         output = tk.Toplevel(self.root)
         output.title(f"Ejecución: {os.path.relpath(script, project)}")
         output.geometry("760x440")
@@ -3031,12 +3038,15 @@ class TurboPyApp:
         def execute():
             runtime = PythonRuntime(self.python_executable, self.libraries_dir)
             version = runtime.ensure_installed()
-            return version, runtime.start_script(script, working_directory=project)
+            missing = runtime.missing_imports(external_modules)
+            if missing:
+                return version, missing, None
+            return version, [], runtime.start_script(script, working_directory=project)
 
         def finished(result, error):
             if state["closed"]:
-                if not error and result and result[1]:
-                    process = result[1]
+                if not error and result and len(result) > 2 and result[2]:
+                    process = result[2]
                     if process.poll() is None:
                         try:
                             process.terminate()
@@ -3049,7 +3059,45 @@ class TurboPyApp:
                 append_output(str(error))
                 status.set("No se pudo ejecutar el programa.")
             else:
-                version, process = result
+                version, missing, process = result
+                if missing:
+                    modules = "\n".join(f"  • {name}" for name in missing)
+                    append_output(
+                        "Estas librerías externas no están instaladas en los "
+                        "paquetes de TurboPy:\n\n"
+                        f"{modules}"
+                    )
+                    status.set("Faltan dependencias externas.")
+                    if messagebox.askyesno(
+                            APP_NAME,
+                            "Faltan estas librerías externas:\n\n"
+                            f"{modules}\n\n"
+                            "¿Instalarlas ahora y ejecutar el programa?",
+                            parent=output):
+                        status.set("Instalando librerías externas…")
+                        append_output("\n\nInstalando dependencias…\n")
+
+                        def install_and_execute():
+                            runtime = PythonRuntime(
+                                self.python_executable, self.libraries_dir
+                            )
+                            version = runtime.ensure_installed()
+                            for module in missing:
+                                runtime.install_package(module)
+                            still_missing = runtime.missing_imports(external_modules)
+                            if still_missing:
+                                names = ", ".join(still_missing)
+                                raise RuntimeError(
+                                    "No se pudieron resolver estas librerías "
+                                    f"después de instalarlas: {names}"
+                                )
+                            process = runtime.start_script(
+                                script, working_directory=project
+                            )
+                            return version, [], process
+
+                        self._run_async(install_and_execute, finished)
+                    return
                 state["process"] = process
                 self._running_processes.add(process)
                 status.set(f"Python {version} · programa en ejecucion")

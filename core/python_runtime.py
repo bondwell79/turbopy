@@ -160,6 +160,39 @@ class PythonRuntime:
             raise RuntimeError(result.stdout.strip() or "No se pudieron listar los paquetes.")
         return json.loads(result.stdout)
 
+    def missing_imports(self, modules: list[str]) -> list[str]:
+        """Comprueba qué módulos están disponibles dentro de librerias/."""
+        if not modules:
+            return []
+        script = (
+            "import importlib.util, json, os, sys\n"
+            "root = os.path.normcase(os.path.abspath(sys.argv[1]))\n"
+            "modules = json.loads(sys.argv[2])\n"
+            "def is_managed(spec):\n"
+            "    if spec is None: return False\n"
+            "    paths = ([spec.origin] if spec.origin else [])\n"
+            "    paths.extend(spec.submodule_search_locations or [])\n"
+            "    for path in paths:\n"
+            "        try:\n"
+            "            if os.path.commonpath((root, os.path.normcase(os.path.abspath(path)))) == root:\n"
+            "                return True\n"
+            "        except (OSError, ValueError):\n"
+            "            pass\n"
+            "    return False\n"
+            "missing = []\n"
+            "for name in modules:\n"
+            "    try: spec = importlib.util.find_spec(name)\n"
+            "    except (ImportError, ValueError): spec = None\n"
+            "    if not is_managed(spec): missing.append(name)\n"
+            "print(json.dumps(missing))\n"
+        )
+        result = self._run_python(
+            ["-c", script, self.libraries_dir, json.dumps(modules)], timeout=120,
+        )
+        if result.returncode:
+            raise RuntimeError(result.stdout.strip() or "No se pudieron comprobar las dependencias.")
+        return json.loads(result.stdout)
+
     def install_package(self, package: str) -> str:
         package = package.strip()
         if not package or package.startswith("-"):
