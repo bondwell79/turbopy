@@ -5,7 +5,7 @@ a = Analysis(
     ['turbopy.py'],
     pathex=[],
     binaries=[],
-    datas=[('plugins', 'plugins')],
+    datas=[('plugins', 'plugins'), ('turbopy_icon.xbm', '.')],
     hiddenimports=['webbrowser'],
     hookspath=[],
     hooksconfig={},
@@ -32,6 +32,7 @@ exe = EXE(
     target_arch=None,
     codesign_identity=None,
     entitlements_file=None,
+    icon=['turbopy.ico'],
 )
 coll = COLLECT(
     exe,

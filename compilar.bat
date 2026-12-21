@@ -6,7 +6,7 @@ py -m PyInstaller --version >nul 2>&1
 if errorlevel 1 goto :missing_pyinstaller
 
 set "DIST_DIR=%~dp0dist\build-%RANDOM%"
-py -m PyInstaller --noconfirm --clean --workpath "%TEMP%\turbopy-build-%RANDOM%" --distpath "%DIST_DIR%" --windowed --onedir --name turbopy --hidden-import webbrowser --add-data "plugins;plugins" turbopy.py
+py -m PyInstaller --noconfirm --clean --workpath "%TEMP%\turbopy-build-%RANDOM%" --distpath "%DIST_DIR%" --windowed --onedir --name turbopy --icon "turbopy.ico" --hidden-import webbrowser --add-data "plugins;plugins" --add-data "turbopy_icon.xbm;." turbopy.py
 if errorlevel 1 goto :build_failed
 
 echo.
