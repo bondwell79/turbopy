@@ -18,9 +18,6 @@ Coloca tus propios plugins en la carpeta ``plugins/`` (esta carpeta o
 _api = None  # referencia a la API de turbopy, se asigna en init()
 
 
-_api = None  # referencia a la API de turbopy, se asigna en init()
-
-
 def _plantilla_funcion():
     """Inserta en el cursor una plantilla de función documentada."""
     plantilla = (
@@ -43,37 +40,51 @@ def _plantilla_funcion():
 
 def _docstring():
     """Genera un docstring a partir de la firma de la función actual."""
-    import re
+    import ast
     texto = _api.open_text()
     editor = _api.get_editor()
     if editor is None:
         return
-    linea, _, col = editor.index("insert").partition(".")
-    linea = int(linea)
+    linea = int(editor.index("insert").split(".")[0])
     lineas = texto.split("\n")
-    # buscar hacia atrás la firma de función
-    firma = None
-    for i in range(linea - 1, -1, -1):
-        if lineas[i].lstrip().startswith(("def ", "async def ")):
-            firma = lineas[i].strip()
-            break
-    if firma is None:
+    try:
+        tree = ast.parse(texto)
+    except SyntaxError:
+        _api.status("No se puede analizar el fichero; corrige primero su sintaxis")
+        return
+    functions = [node for node in ast.walk(tree)
+                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))
+                 and node.lineno <= linea <= node.end_lineno]
+    if not functions:
         _api.status("No se encontró una firma de función encima del cursor")
         return
-    m = re.match(r"(?:async\s+)?def\s+([A-Za-z_]\w*)\s*\((.*)\)", firma)
-    if not m:
+    funcion = max(functions, key=lambda node: node.lineno)
+    nombre = funcion.name
+    argumentos = funcion.args
+    nombres = [arg.arg for arg in (
+        argumentos.posonlyargs + argumentos.args
+        + ([argumentos.vararg] if argumentos.vararg else [])
+        + argumentos.kwonlyargs
+        + ([argumentos.kwarg] if argumentos.kwarg else []))]
+    firma_linea = lineas[funcion.lineno - 1]
+    indentacion = firma_linea[:len(firma_linea) - len(firma_linea.lstrip())]
+    inicio_linea = editor.index("insert linestart")
+    fin_linea = editor.index("insert lineend")
+    prefijo = editor.get(inicio_linea, "insert")
+    sufijo = editor.get("insert", fin_linea)
+    if prefijo.strip() or sufijo.strip():
+        _api.status("Coloca el cursor en una línea vacía del cuerpo de la función")
         return
-    nombre, args = m.group(1), m.group(2)
-    nombres = [a.split(":")[0].split("=")[0].strip()
-               for a in args.split(",") if a.strip() and a.strip() != "*"]
-    doc = ['"""', f"    {nombre}", ""]
+
+    sangria = indentacion + "    "
+    doc = [f'{sangria}"""', f"{sangria}    {nombre}", f"{sangria}"]
     for n in nombres:
-        doc.append(f"    {n}: ...")
-    doc.append("")
-    doc.append("    Devuelve: ...")
-    doc.append('    """')
-    editor.insert("insert", "\n".join(doc) + "\n")
-    api.status("Docstring insertado")
+        doc.append(f"{sangria}    {n}: ...")
+    doc.extend([f"{sangria}", f"{sangria}    Devuelve: ...",
+                f'{sangria}"""'])
+    editor.delete(inicio_linea, fin_linea)
+    editor.insert(inicio_linea, "\n".join(doc) + "\n")
+    _api.status("Docstring insertado")
 
 
 def _resumen_fichero():

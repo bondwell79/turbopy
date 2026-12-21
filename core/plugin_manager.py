@@ -98,15 +98,21 @@ class TurboPyAPI:
         editor = self.get_editor()
         if editor is not None:
             editor.insert("insert", text)
+            self._app.update_cursor_position()
 
     def replace_selection(self, text: str) -> None:
         editor = self.get_editor()
         if editor is not None:
             try:
-                editor.delete("sel.first", "sel.last")
-            except Exception:
-                pass
-            editor.insert("insert", text)
+                start = editor.index("sel.first")
+                end = editor.index("sel.last")
+            except _tk.TclError:
+                start = editor.index("insert")
+            else:
+                editor.delete(start, end)
+            editor.insert(start, text)
+            editor.mark_set("insert", f"{start}+{len(text)}c")
+            self._app.update_cursor_position()
 
     # --- análisis -----------------------------------------------------------
     def analyze_current_file(self):

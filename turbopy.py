@@ -173,7 +173,7 @@ class PythonText(tk.Text):
         self.bind("<Button-4>", self._on_wheel_linux)      # Linux
         self.bind("<Button-5>", self._on_wheel_linux)
         self.bind("<<Modified>>", self._on_modified)
-        self._modified = False
+        self._dirty = False
 
     def set_font_size(self, size: int):
         """Cambia el tamaño de fuente del editor y sus números de línea."""
@@ -225,7 +225,7 @@ class PythonText(tk.Text):
         last_i = min(int(last_f * total) + 1, total)
         lines = []
         for i in range(first_i, last_i + 1):
-            marker = " ●" if self.edit_modified() and i == self._current_line() else ""
+            marker = " ●" if self._dirty and i == self._current_line() else ""
             lines.append(f"{i:>4}{marker}")
         self._line_numbers.configure(state="normal")
         self._line_numbers.delete("1.0", "end")
@@ -262,26 +262,26 @@ class PythonText(tk.Text):
         self._y_scrollbar_cmd = cmd
 
     def _on_key_release(self, event=None):
-        if event and event.keysym in ("Return", "BackSpace", "Tab"):
+        if event and event.keysym == "Return":
             self._auto_indent()
+        self.app.update_cursor_position()
 
     def _auto_indent(self):
         """Mantiene la indentación al pulsar Intro."""
-        if self.edit_modified():
-            line = self.get("insert linestart", "insert")
-            indent = re.match(r"[ \t]*", line).group()
-            # indentación extra para def/class/if...:
-            if line.rstrip().endswith(":"):
-                indent += "    "
-            if self.index("insert") != self.index("insert linestart + %dc" % len(indent)):
-                self.delete("insert")
+        previous_line = self.get("insert -1line linestart",
+                                 "insert -1line lineend")
+        indent = re.match(r"[ \t]*", previous_line).group()
+        if previous_line.rstrip().endswith(":"):
+            indent += "    "
+        if indent:
             self.insert("insert", indent)
-            return "break"
 
     def _on_modified(self, event=None):
         if not self.edit_modified():
             return
+        self._dirty = True
         self.edit_modified(False)
+        self.highlight_async()
         self.app.editor_modified_changed()
 
     def _on_button_release(self, event=None):
@@ -398,13 +398,24 @@ class NotebookEditor(ttk.Frame):
         self.nb.add(frame, text="Bienvenida")
         return frame
 
+    def _remove_welcome(self):
+        if self._welcome.winfo_exists():
+            try:
+                self.nb.forget(self._welcome)
+            except tk.TclError:
+                pass
+            self._welcome.destroy()
+
     # -- API ------------------------------------------------------------------
     def open_file(self, path: str, focus: bool = True) -> PythonText:
         path = os.path.abspath(path)
-        if path in self.pages:
+        existing_path = next((opened for opened in self.pages
+                              if os.path.normcase(opened)
+                              == os.path.normcase(path)), None)
+        if existing_path is not None:
             if focus:
-                self.nb.select(self.pages[path].master)
-            return self.pages[path]
+                self.nb.select(self.pages[existing_path].master)
+            return self.pages[existing_path]
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as fh:
                 content = fh.read()
@@ -417,16 +428,12 @@ class NotebookEditor(ttk.Frame):
         page = ttk.Frame(self.nb)
         text = PythonText(page, self.app)
         text.insert("1.0", content)
+        text._dirty = False
         text.edit_modified(False)
         self.pages[path] = text
         name = os.path.basename(path)
         self.nb.add(page, text=name)
-        if self._welcome.winfo_exists():
-            try:
-                self.nb.forget(self._welcome)
-            except tk.TclError:
-                pass
-            self._welcome.destroy()
+        self._remove_welcome()
         if focus:
             self.nb.select(page)
         self._sync_selection()
@@ -470,6 +477,7 @@ class NotebookEditor(ttk.Frame):
             suffix += 1
         self.pages[key] = text
         self.nb.add(page, text="Sin título")
+        self._remove_welcome()
         self.nb.select(page)
         self._sync_selection()
         text.xview_moveto(0.0)
@@ -521,7 +529,7 @@ class NotebookEditor(ttk.Frame):
             return
         self.nb.select(widget.master)
         name = self._tab_name(widget)
-        if widget.edit_modified():
+        if widget._dirty:
             answer = messagebox.askyesnocancel(
                 APP_NAME, f"¿Guardar cambios de {name}?")
             if answer is None:
@@ -618,38 +626,56 @@ class NotebookEditor(ttk.Frame):
 
     def close_all(self):
         for text in list(self.pages.values()):
-            self.close_current()
+            tab_id = str(text.master)
+            self.close_tab(tab_id)
+            if tab_id in self.nb.tabs():
+                return
+        for page, _title in list(self.diagram_pages.values()):
+            tab_id = str(page)
+            self.close_tab(tab_id)
 
     def save(self, text: PythonText | None = None, save_as: bool = False):
-        """Guarda un fichero y devuelve el widget editor asociado (o None).
-
-        Devuelve None si el usuario cancela el diálogo de «Guardar como».
-        Tras guardar, `_replace_path` puede recrear el widget de pestaña, así
-        que siempre se devuelve el widget vigente.
-        """
+        """Guarda un fichero y devuelve su widget o None si no se guardó."""
         if text is None:
             text = self.current()
         if text is None:
             return None
         path = self._path_of(text)
         if not path or save_as:
-            path = filedialog.asksaveasfilename(
-                defaultextension=".py",
-                filetypes=[("Python", "*.py"), ("Todos", "*.*")],
-                initialfile="sin_titulo.py")
+            initial_path = path if path and not path.startswith("<sin título") else None
+            options = {
+                "defaultextension": ".py",
+                "filetypes": [("Python", "*.py"), ("Todos", "*.*")],
+                "initialfile": os.path.basename(initial_path)
+                if initial_path else "sin_titulo.py",
+            }
+            if initial_path:
+                options["initialdir"] = os.path.dirname(initial_path)
+            path = filedialog.asksaveasfilename(**options)
             if not path:
                 return None
+        path = os.path.abspath(path)
+        normalized_path = os.path.normcase(path)
+        already_open = next((other for other, widget in self.pages.items()
+                             if widget is not text
+                             and os.path.normcase(os.path.abspath(other))
+                             == normalized_path), None)
+        if already_open:
+            messagebox.showerror(
+                APP_NAME, f"El fichero ya está abierto en otra pestaña:\n{already_open}")
+            return None
         try:
             with open(path, "w", encoding="utf-8") as fh:
                 fh.write(text.get("1.0", "end-1c"))
         except OSError as exc:
             messagebox.showerror(APP_NAME, f"No se pudo guardar:\n{exc}")
             return None
+        text._dirty = False
         text.edit_modified(False)
         self._replace_path(text, path)
         self.app.log_status(f"Guardado: {os.path.basename(path)}")
         self.app.refresh_analysis()
-        return self.current()
+        return text
 
     def _path_of(self, text: PythonText) -> str | None:
         for path, t in self.pages.items():
@@ -659,40 +685,13 @@ class NotebookEditor(ttk.Frame):
 
     def _replace_path(self, text: PythonText, new_path: str):
         old = self._path_of(text)
-        if old == new_path:
-            return
-        if old:
-            del self.pages[old]
-        self.pages[new_path] = text
-        # Reconstruir la pestaña: al olvidar el child de la jerarquía Tk se
-        # pierde la opción "text" del Notebook, así que se crea una página
-        # nueva, se traslada el contenido y la posición (en la medida de lo
-        # posible) se conserva reinsertando en el índice original.
-        page = text.master
-        content = text.get("1.0", "end-1c")
-        try:
-            idx = int(self.nb.index(page))
-        except (tk.TclError, ValueError):
-            idx = "end"
-        self.nb.forget(page)
-        page.destroy()
-        new_page = ttk.Frame(self.nb)
-        try:
-            self.nb.insert(idx, new_page, text=os.path.basename(new_path))
-        except tk.TclError:
-            self.nb.insert("end", new_page, text=os.path.basename(new_path))
-        new_text = PythonText(new_page, self.app)
-        new_text.insert("1.0", content)
-        new_text.edit_modified(False)
-        new_text.highlight()
-        self.pages[new_path] = new_text
-        # conservar la posición vertical de lectura del editor anterior
-        try:
-            new_text.yview_moveto(text.yview()[0])
-        except tk.TclError:
-            pass
-        self.nb.select(new_page)
-        self.current_path = new_path
+        if old != new_path:
+            if old:
+                del self.pages[old]
+            self.pages[new_path] = text
+        self.nb.tab(text.master, text=f"{os.path.basename(new_path)}  x")
+        if self.current() is text:
+            self.current_path = new_path
         self.app._set_window_title()
         self._set_modified_marker()
 
@@ -705,7 +704,7 @@ class NotebookEditor(ttk.Frame):
         for path, text in self.pages.items():
             base = ("Sin título" if path.startswith("<sin título")
                     else os.path.basename(path))
-            marker = " ●" if text.edit_modified() else ""
+            marker = " ●" if text._dirty else ""
             try:
                 self.nb.tab(text.master, text=f"{base}{marker}  x")
             except tk.TclError:
@@ -1266,15 +1265,20 @@ class SearchDialog(tk.Toplevel):
         if pat is None:
             return
         content = editor.get("1.0", "end-1c")
-        pos = self._find_in_text(pat, content, editor.index("insert"))
+        try:
+            start = editor.index("sel.last")
+        except tk.TclError:
+            start = editor.index("insert")
+        pos = self._find_in_text(pat, content, start)
         if pos is None:  # volver a empezar desde el inicio
             pos = self._find_in_text(pat, content, "1.0")
-        if pos:
+        if pos is not None:
             editor.tag_remove("sel", "1.0", "end")
             match_text = self.find_var.get()
             editor.tag_add("sel", pos, f"{pos}+{len(match_text)}c")
             editor.mark_set("insert", pos)
             editor.see(pos)
+            self.app.update_cursor_position()
 
     def _find_in_text(self, pat, content, from_index):
         line, col = (int(x) for x in from_index.split("."))
@@ -1299,8 +1303,11 @@ class SearchDialog(tk.Toplevel):
         if pat is None:
             return
         if sel is not None and pat.fullmatch(sel):
+            start = editor.index("sel.first")
             editor.delete("sel.first", "sel.last")
-            editor.insert("insert", self.replace_var.get())
+            replacement = self.replace_var.get()
+            editor.insert(start, replacement)
+            editor.mark_set("insert", f"{start}+{len(replacement)}c")
         self.find_next()
 
     def replace_all(self):
@@ -1311,11 +1318,13 @@ class SearchDialog(tk.Toplevel):
         if pat is None:
             return
         content = editor.get("1.0", "end-1c")
-        new_content, count = pat.subn(self.replace_var.get(), content)
+        replacement = self.replace_var.get()
+        new_content, count = pat.subn(lambda _match: replacement, content)
         if count:
             editor.delete("1.0", "end")
             editor.insert("1.0", new_content)
             editor.edit_modified(True)
+            self.app.update_cursor_position()
         self.app.log_status(f"Reemplazos realizados: {count}")
 
 
@@ -1610,6 +1619,7 @@ class TurboPyApp:
         ed.see(index)
         ed._refresh_line_numbers()
         ed._schedule_line_numbers()
+        self.update_cursor_position()
         try:
             ed._line_numbers.yview_moveto(ed.yview()[0])
         except tk.TclError:
@@ -1622,6 +1632,7 @@ class TurboPyApp:
                 ed.edit_undo()
             except tk.TclError:
                 pass
+            self.update_cursor_position()
 
     def _redo(self):
         ed = self.editor.current()
@@ -1630,11 +1641,13 @@ class TurboPyApp:
                 ed.edit_redo()
             except tk.TclError:
                 pass
+            self.update_cursor_position()
 
     def _cut(self):
         ed = self.editor.current()
         if ed:
             ed.event_generate("<<Cut>>")
+            self.update_cursor_position()
 
     def _copy(self):
         ed = self.editor.current()
@@ -1645,6 +1658,7 @@ class TurboPyApp:
         ed = self.editor.current()
         if ed:
             ed.event_generate("<<Paste>>")
+            self.update_cursor_position()
 
     def get_selection(self) -> str:
         ed = self.editor.current()
@@ -1741,6 +1755,7 @@ class TurboPyApp:
 
     def editor_modified_changed(self):
         self.editor._set_modified_marker()
+        self._set_window_title()
         ed = self.editor.current()
         if ed is not None:
             ed._schedule_line_numbers()
@@ -1755,20 +1770,21 @@ class TurboPyApp:
                             else os.path.basename(path))
         title = APP_NAME
         if name:
-            title = f"{name}{' ●' if ed and ed.edit_modified() else ''} — {APP_NAME}"
+            title = f"{name}{' ●' if ed and ed._dirty else ''} — {APP_NAME}"
         self.root.title(title)
 
     def _on_close(self):
         # avisar de ficheros sin guardar
         for text in list(self.editor.pages.values()):
-            if text.edit_modified():
+            if text._dirty:
                 name = self.editor._tab_name(text) or "sin título"
                 answer = messagebox.askyesnocancel(
                     APP_NAME, f"¿Guardar cambios de {name}?")
                 if answer is None:
                     return
                 if answer:
-                    self.editor.save(text)
+                    if self.editor.save(text) is None:
+                        return
         self.root.destroy()
 
     # -- análisis -----------------------------------------------------------------
