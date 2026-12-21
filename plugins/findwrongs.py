@@ -6,6 +6,7 @@ import tkinter as tk
 
 _api = None
 _binding_id = None
+_theme_binding_id = None
 _jobs = {}
 _last_errors = {}
 
@@ -15,10 +16,23 @@ _DEBOUNCE_MS = 300
 
 
 def _configure_editor(editor):
-    editor.tag_configure(_LINE_TAG, background="#ffe3e3")
-    editor.tag_configure(_ERROR_TAG, foreground="#b42318", underline=True)
+    dark = editor.app.color_mode == "noche"
+    editor.tag_configure(
+        _LINE_TAG, background="#4b1f26" if dark else "#ffe3e3")
+    editor.tag_configure(
+        _ERROR_TAG,
+        foreground="#ffb4ab" if dark else "#b42318",
+        underline=True)
     editor.tag_raise(_LINE_TAG)
     editor.tag_raise(_ERROR_TAG)
+
+
+def _theme_changed(event=None):
+    for editor in _api._app.editor.pages.values():
+        try:
+            _configure_editor(editor)
+        except tk.TclError:
+            continue
 
 
 def _modified(event):
@@ -73,17 +87,19 @@ def _check(editor):
 
 
 def init(api):
-    global _api, _binding_id
+    global _api, _binding_id, _theme_binding_id
     _api = api
     root = api._app.root
     _binding_id = root.bind_all("<<Modified>>", _modified, add="+")
+    _theme_binding_id = root.bind_all(
+        "<<ThemeChanged>>", _theme_changed, add="+")
     for editor in api._app.editor.pages.values():
         _configure_editor(editor)
     api.log("plugin «findwrongs» cargado")
 
 
 def shutdown(api):
-    global _binding_id
+    global _binding_id, _theme_binding_id
     root = api._app.root
     if _binding_id:
         try:
@@ -91,6 +107,12 @@ def shutdown(api):
         except tk.TclError:
             pass
         _binding_id = None
+    if _theme_binding_id:
+        try:
+            root.unbind("<<ThemeChanged>>", _theme_binding_id)
+        except tk.TclError:
+            pass
+        _theme_binding_id = None
     for editor, job in list(_jobs.items()):
         try:
             editor.after_cancel(job)

@@ -14,10 +14,11 @@ _api = None
 _settings = {}
 _binding_id = None
 _modified_binding_id = None
-_popup = None
+_preview = None
 _request_number = 0
 _auto_jobs = {}
 _suppressed_edits = set()
+_last_auto_sources = {}
 _AUTO_DELAY_MS = 700
 
 _DEFAULTS = {
@@ -183,18 +184,41 @@ def _request_completion(source, cursor_offset):
     return completion[:4000]
 
 
-def _close_popup():
-    global _popup
-    if _popup is not None:
+def _clear_preview(unset_anchor=True, suppress_edit=False):
+    global _preview
+    state = _preview
+    if state is None:
+        return None
+    _preview = None
+    editor = state["editor"]
+    for sequence, binding_id in state["bindings"]:
         try:
-            _popup.destroy()
+            editor.unbind(sequence, binding_id)
         except tk.TclError:
             pass
-        _popup = None
+    anchor = state["anchor"]
+    try:
+        if suppress_edit:
+            _suppressed_edits.add(editor)
+        editor.delete(anchor, f"{anchor}+1c")
+        if unset_anchor:
+            editor.mark_unset(anchor)
+    except tk.TclError:
+        pass
+    try:
+        state["label"].destroy()
+    except tk.TclError:
+        pass
+    return anchor
+
+
+def _dismiss_preview(event=None, suppress_edit=False):
+    _clear_preview(suppress_edit=suppress_edit)
+    return "break" if event and getattr(event, "keysym", None) == "Escape" else None
 
 
 def _show_completion(editor, source, cursor, completion):
-    global _popup
+    global _preview
     try:
         if not editor.winfo_exists():
             return
@@ -205,58 +229,65 @@ def _show_completion(editor, source, cursor, completion):
     except tk.TclError:
         return
 
-    _close_popup()
-    popup = tk.Toplevel(editor)
-    _popup = popup
-    popup.overrideredirect(True)
-    popup.transient(_api._app.root)
-    frame = ttk.Frame(popup, padding=6, relief="solid")
-    frame.pack(fill="both", expand=True)
-    ttk.Label(frame, text="Sugerencia LLM · Tab para insertar").pack(anchor="w")
-    preview = tk.Text(frame, height=min(7, max(2, completion.count("\n") + 1)),
-                      width=72, wrap="none", font=editor.cget("font"),
-                      borderwidth=0, padx=4, pady=4)
-    preview.pack(fill="both", expand=True)
-    preview.insert("1.0", completion)
-    preview.configure(state="disabled")
+    _clear_preview()
+    _last_auto_sources[editor] = source
+    anchor = "_turbopy_llm_preview"
+    editor.mark_set(anchor, cursor)
+    editor.mark_gravity(anchor, "left")
+    label = tk.Label(
+        editor, text=completion, anchor="nw", justify="left",
+        foreground="#888888", background=editor.cget("background"),
+        font=editor.cget("font"), borderwidth=0, highlightthickness=0,
+        padx=0, pady=0, takefocus=0)
+    editor.window_create(anchor, window=label, align="top")
 
     def accept(event=None):
-        if not popup.winfo_exists():
+        state = _preview
+        if state is None or state["editor"] is not editor:
             return "break"
         try:
-            if (editor.get("1.0", "end-1c") == source
-                    and editor.index("insert") == cursor):
-                _suppressed_edits.add(editor)
-                editor.insert("insert", completion)
-                editor.focus_set()
-                editor.highlight_async()
-                _api.status("Autocompletado insertado")
-            else:
+            if editor.get("1.0", "end-1c") != source:
+                _clear_preview(suppress_edit=True)
                 _api.status("Sugerencia descartada: el código cambió")
+                return "break"
+            insertion_point = _clear_preview(
+                unset_anchor=False, suppress_edit=True)
+            _last_auto_sources[editor] = source + completion
+            _suppressed_edits.add(editor)
+            editor.insert(insertion_point, completion)
+            editor.mark_set("insert", f"{insertion_point}+{len(completion)}c")
+            editor.mark_unset(insertion_point)
+            editor.focus_set()
+            editor.highlight_async()
+            editor.app.update_cursor_position()
+            _api.status("Autocompletado insertado")
         except tk.TclError:
             _suppressed_edits.discard(editor)
-            pass
-        _close_popup()
         return "break"
 
-    def dismiss(event=None):
-        _close_popup()
-        return "break"
+    def dismiss_on_key(event):
+        if event.keysym in {
+                "Shift_L", "Shift_R", "Control_L", "Control_R",
+                "Alt_L", "Alt_R", "Meta_L", "Meta_R", "Caps_Lock"}:
+            return
+        manual_request = (event.keysym == "space" and event.state & 0x0004)
+        _dismiss_preview(
+            event,
+            suppress_edit=(event.keysym == "Escape" or manual_request))
 
-    ttk.Button(frame, text="Insertar", command=accept).pack(anchor="e", pady=(4, 0))
-    popup.bind("<KeyPress-Tab>", accept)
-    popup.bind("<KeyPress-Return>", accept)
-    popup.bind("<Escape>", dismiss)
-    box = editor.bbox("insert")
-    if box:
-        x, y, _width, height = box
-        popup.geometry(f"+{editor.winfo_rootx() + x}+"
-                       f"{editor.winfo_rooty() + y + height}")
-    else:
-        popup.geometry(f"+{editor.winfo_rootx() + 24}+"
-                       f"{editor.winfo_rooty() + 40}")
-    popup.focus_set()
-    _api.status("Sugerencia lista: Tab o botón Insertar para aceptarla")
+    def dismiss_on_click(event):
+        _dismiss_preview(event, suppress_edit=True)
+
+    bindings = [
+        ("<KeyPress-Tab>", editor.bind("<KeyPress-Tab>", accept, add="+")),
+        ("<KeyPress>", editor.bind("<KeyPress>", dismiss_on_key, add="+")),
+        ("<Button-1>", editor.bind("<Button-1>", dismiss_on_click, add="+")),
+    ]
+    label.bind("<Button-1>", lambda event: _dismiss_preview(
+        event, suppress_edit=True), add="+")
+    _preview = {"editor": editor, "anchor": anchor, "label": label,
+                "bindings": bindings}
+    _api.status("Vista previa lista: pulsa Tab para insertarla")
 
 
 def _complete(event=None, editor=None):
@@ -275,7 +306,7 @@ def _complete(event=None, editor=None):
 
     _request_number += 1
     request_number = _request_number
-    _close_popup()
+    _clear_preview(suppress_edit=True)
     _api.status("Consultando endpoint LLM…")
 
     def worker():
@@ -336,6 +367,10 @@ def _on_editor_modified(event):
     try:
         if not editor.winfo_exists():
             return
+        source = editor.get("1.0", "end-1c")
+        if _last_auto_sources.get(editor) == source:
+            return
+        _last_auto_sources[editor] = source
         previous = _auto_jobs.pop(editor, None)
         if previous is not None:
             editor.after_cancel(previous)
@@ -363,9 +398,10 @@ def init(api):
 def shutdown(api):
     global _request_number, _binding_id, _modified_binding_id
     _request_number += 1
-    _close_popup()
+    _clear_preview()
     _cancel_auto_jobs()
     _suppressed_edits.clear()
+    _last_auto_sources.clear()
     if _binding_id:
         try:
             api._app.root.unbind("<Control-space>", _binding_id)

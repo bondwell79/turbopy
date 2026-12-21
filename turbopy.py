@@ -443,11 +443,25 @@ class NotebookEditor(ttk.Frame):
     # -- pestaña de bienvenida ------------------------------------------------
     def _build_welcome(self):
         frame = ttk.Frame(self.nb)
-        lbl = ttk.Label(frame, text="turbopy — editor Python",
+        ttk.Label(frame, text="\n" * 4).pack()
+        lbl = ttk.Label(frame, text=f"turbopy {APP_VERSION} — editor Python",
                         font=("Segoe UI", 18, "bold"), foreground="#333")
         lbl.pack(pady=(40, 6))
         ttk.Label(frame, text=f"Programado por {AUTHOR}",
-                  foreground="#666").pack(pady=(0, 14))
+                  foreground="#666").pack(pady=(0, 0))
+        ttk.Label(frame, text="\n" * 7).pack()
+        ttk.Label(
+            frame,
+            text=("Editor especializado en Python, con herramientas avanzadas "
+                  "de investigación de código y ayudas para el programador. "
+                  "Analiza proyectos, localiza errores y facilita la "
+                  "comprensión y navegación por el código."),
+            font=("Segoe UI", 10, "italic"),
+            foreground="#555",
+            justify="center",
+            wraplength=680,
+        ).pack()
+        ttk.Label(frame, text="\n" * 3).pack()
         hints = [
             "Abre una carpeta:  Archivo ▸ Abrir carpeta…",
             "Nuevo fichero:  Ctrl+N     Guardar:  Ctrl+S",
