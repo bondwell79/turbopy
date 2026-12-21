@@ -40,7 +40,7 @@ from core.plugin_manager import PluginManager, PluginInfo, TurboPyAPI
 from core.python_runtime import PythonRuntime
 
 APP_NAME = "turbopy"
-APP_VERSION = "1.0.0"
+APP_VERSION = "1.0.1"
 AUTHOR = "Rubén Pastor"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PYTHON_DIR = os.path.join(APP_DIR, "python")
