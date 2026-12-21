@@ -7,9 +7,10 @@ Interfaz gráfica construida con `tkinter` (sin dependencias externas).
 
 ## Requisitos
 
-- Python 3.10 o superior (probado con 3.14).
-- `tkinter` (incluido en la instalación estándar de Python en Windows/macOS;
-  en Linux: `sudo apt install python3-tk`).
+- En Windows, la carpeta distribuida incluye CPython 3.15.3 y `tkinter`; inicia
+  el editor con `Turbopy.bat`. No requiere una instalacion previa de Python.
+- Para ejecutar `python turbopy.py` desde una consola se puede usar Python 3.10
+  o superior con `tkinter`.
 
 ## Uso
 
@@ -54,6 +55,21 @@ español de lo que hace**. Los informes se pueden exportar a texto o JSON
 (`Proyecto ▸ Exportar informe de análisis…`).
 
 El mismo análisis está disponible sin GUI con `--analyze` (ver arriba).
+
+Desde `Proyecto ▸ Ejecutar proyecto`, TurboPy ejecuta el fichero Python activo
+dentro de la carpeta del proyecto. Si no hay uno activo, busca `main.py`,
+`app.py` o `__main__.py` y, si no los encuentra, permite seleccionar el fichero.
+TurboPy ejecuta ese programa con el intérprete incluido en `python/python.exe`.
+Los paquetes de `Proyecto ▸ Paquetes Python…` se guardan en `librerias/` y
+quedan disponibles para los proyectos que se abran desde esta instalación de
+TurboPy.
+
+`turbopy.py` calcula las rutas absolutas de `python/` y `librerias/` a partir de
+su propio directorio. Por eso se puede comprimir la carpeta completa, extraerla
+en otra ubicación y seguir usando el runtime incluido sin editar rutas ni
+depender de otras instalaciones de Python. Si falta `python/python.exe`, TurboPy
+descarga la última versión estable de CPython desde python.org en esa misma
+carpeta.
 
 ### 3. Plugins en Python
 
@@ -100,10 +116,14 @@ Plugins de ejemplo incluidos:
 
 ```
 turbopy/
+├── Turbopy.bat            # inicia el editor con el Python incluido
 ├── turbopy.py              # aplicación principal (GUI + modo CLI --analyze)
+├── python/                 # runtime CPython 3.15.3 de esta instalación
+├── librerias/              # paquetes locales instalados desde TurboPy
 ├── core/
 │   ├── analyzer.py         # análisis estático AST (ficheros, clases, funciones)
-│   └── plugin_manager.py   # carga de plugins + TurboPyAPI
+│   ├── plugin_manager.py   # carga de plugins + TurboPyAPI
+│   └── python_runtime.py   # descarga/gestión del Python local
 └── plugins/
     ├── herramientas.py     # plugin de ejemplo
     └── estadisticas.py     # plugin de ejemplo

@@ -29,7 +29,7 @@ PY_SUFFIXES = (".py", ".pyw", ".pyi")
 IGNORED_DIRS = {
     ".git", ".hg", ".svn", "__pycache__", ".mypy_cache", ".pytest_cache",
     ".tox", ".nox", "node_modules", ".venv", "venv", "env", "site-packages",
-    ".idea", ".vscode", "dist", "build", ".eggs",
+    ".idea", ".vscode", "dist", "build", ".eggs", "python", "librerias",
 }
 
 try:

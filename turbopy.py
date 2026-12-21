@@ -25,9 +25,11 @@ from __future__ import annotations
 import ast
 import json
 import os
+import queue
 import re
 import sys
 import textwrap
+import threading
 import tkinter as tk
 from tkinter import filedialog, messagebox, ttk
 
@@ -35,9 +37,14 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from core import analyzer
 from core.plugin_manager import PluginManager, PluginInfo, TurboPyAPI
+from core.python_runtime import PythonRuntime
 
 APP_NAME = "turbopy"
 APP_VERSION = "1.0.0"
+APP_DIR = os.path.dirname(os.path.abspath(__file__))
+PYTHON_DIR = os.path.join(APP_DIR, "python")
+PYTHON_EXECUTABLE = os.path.join(PYTHON_DIR, "python.exe")
+LIBRARIES_DIR = os.path.join(APP_DIR, "librerias")
 
 # ---------------------------------------------------------------------------
 # Resaltado de sintaxis (implementación sencilla, sin dependencias externas)
@@ -1455,6 +1462,102 @@ class ProjectSearchDialog(tk.Toplevel):
         self.app._scroll_visible(start)
 
 
+class PythonPackagesDialog(tk.Toplevel):
+    """Instala y desinstala paquetes en el entorno del proyecto actual."""
+
+    def __init__(self, master, app):
+        super().__init__(master)
+        self.app = app
+        self.runtime = PythonRuntime(PYTHON_EXECUTABLE, LIBRARIES_DIR)
+        self.title("Paquetes Python de TurboPy")
+        self.geometry("480x420")
+        self.transient(master)
+
+        frame = ttk.Frame(self, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(frame, text="Paquetes instalados en librerias/").pack(anchor="w")
+        self.packages = tk.Listbox(frame, height=12, exportselection=False)
+        self.packages.pack(fill="both", expand=True, pady=(6, 8))
+
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x")
+        self.package_name = tk.StringVar()
+        self.package_entry = ttk.Entry(controls, textvariable=self.package_name)
+        self.package_entry.pack(side="left", fill="x", expand=True)
+        self.package_entry.bind("<Return>", lambda _event: self.install())
+        self.install_button = ttk.Button(
+            controls, text="Instalar", command=self.install
+        )
+        self.install_button.pack(side="left", padx=(6, 0))
+        self.remove_button = ttk.Button(
+            controls, text="Desinstalar seleccionado", command=self.uninstall
+        )
+        self.remove_button.pack(side="left", padx=(6, 0))
+
+        self.status = tk.StringVar(value="Preparando Python del proyecto…")
+        ttk.Label(frame, textvariable=self.status).pack(anchor="w", pady=(8, 0))
+        self.refresh()
+
+    def _set_busy(self, busy: bool, message: str):
+        state = "disabled" if busy else "normal"
+        self.install_button.configure(state=state)
+        self.remove_button.configure(state=state)
+        self.package_entry.configure(state=state)
+        self.status.set(message)
+
+    def refresh(self):
+        self._set_busy(True, "Preparando Python y leyendo paquetes…")
+
+        def load():
+            self.runtime.ensure_installed()
+            return self.runtime.list_packages()
+
+        self.app._run_async(load, self._show_packages)
+
+    def _show_packages(self, packages, error):
+        if not self.winfo_exists():
+            return
+        self._set_busy(False, "No se pudo cargar la lista." if error else "Listo")
+        if error:
+            messagebox.showerror(APP_NAME, str(error), parent=self)
+            return
+        self.packages.delete(0, "end")
+        for package in packages:
+            self.packages.insert("end", f"{package['name']}  {package['version']}")
+
+    def install(self):
+        package = self.package_name.get().strip()
+        if not package:
+            return
+        self._set_busy(True, f"Instalando {package}…")
+
+        def install_package():
+            self.runtime.ensure_installed()
+            return self.runtime.install_package(package)
+
+        self.app._run_async(install_package, self._package_changed)
+
+    def uninstall(self):
+        selection = self.packages.curselection()
+        if not selection:
+            return
+        package = self.packages.get(selection[0]).rsplit("  ", 1)[0]
+        self._set_busy(True, f"Desinstalando {package}…")
+        self.app._run_async(
+            lambda: self.runtime.uninstall_package(package), self._package_changed
+        )
+
+    def _package_changed(self, _output, error):
+        if not self.winfo_exists():
+            return
+        if error:
+            self._set_busy(False, "La operacion ha fallado.")
+            messagebox.showerror(APP_NAME, str(error), parent=self)
+            return
+        self.package_name.set("")
+        self.refresh()
+
+
 # ---------------------------------------------------------------------------
 # Aplicación
 # ---------------------------------------------------------------------------
@@ -1473,6 +1576,7 @@ class TurboPyApp:
         self.font_size = 11
         self._last_search_term = ""
         self._plugin_items: list[tuple] = []
+        self._running_processes: set = set()
 
         self._configure_styles()
         self._build_layout()
@@ -1562,6 +1666,11 @@ class TurboPyApp:
                               command=self.open_folder_dialog)
         proj_menu.add_command(label="Re-analizar proyecto",
                               command=self.refresh_analysis)
+        proj_menu.add_separator()
+        proj_menu.add_command(label="Ejecutar proyecto",
+                              command=self.run_project)
+        proj_menu.add_command(label="Paquetes Python…",
+                              command=self.manage_python_packages)
         proj_menu.add_separator()
         proj_menu.add_command(label="Exportar informe de análisis…",
                               command=self.export_report)
@@ -1663,6 +1772,197 @@ class TurboPyApp:
         self.refresh_analysis()
         self.log_status(f"Proyecto abierto: {path}")
         self._set_window_title()
+
+    def _run_async(self, work, callback):
+        """Ejecuta una tarea lenta fuera del hilo de la interfaz."""
+        results = queue.Queue()
+
+        def worker():
+            try:
+                result, error = work(), None
+            except Exception as exc:
+                result, error = None, exc
+            results.put((result, error))
+
+        def deliver():
+            try:
+                result, error = results.get_nowait()
+            except queue.Empty:
+                try:
+                    self.root.after(50, deliver)
+                except tk.TclError:
+                    pass
+                return
+            callback(result, error)
+
+        threading.Thread(target=worker, daemon=True).start()
+        self.root.after(50, deliver)
+
+    def _require_project(self) -> bool:
+        if self.project_path:
+            return True
+        messagebox.showinfo(APP_NAME, "Abre una carpeta de proyecto primero.")
+        return False
+
+    def manage_python_packages(self):
+        if self._require_project():
+            PythonPackagesDialog(self.root, self)
+
+    def run_project(self):
+        if not self._require_project():
+            return
+
+        project = self.project_path
+        editor = self.editor.current()
+        script = self.editor._path_of(editor) if editor else None
+        if script and not script.lower().endswith(".py"):
+            script = None
+        if script and editor._dirty:
+            if not messagebox.askyesno(
+                    APP_NAME, "El fichero activo tiene cambios sin guardar. ¿Guardarlo antes de ejecutar?"):
+                return
+            if self.save_file(editor) is None:
+                return
+            script = self.editor._path_of(editor)
+
+        if not script or not os.path.isfile(script):
+            script = next((os.path.join(project, name) for name in
+                           ("main.py", "app.py", "__main__.py")
+                           if os.path.isfile(os.path.join(project, name))), None)
+        if script:
+            try:
+                if os.path.commonpath((os.path.abspath(project),
+                                       os.path.abspath(script))) != os.path.abspath(project):
+                    script = None
+            except ValueError:
+                script = None
+        if not script:
+            script = filedialog.askopenfilename(
+                title="Seleccionar programa Python del proyecto",
+                initialdir=project,
+                filetypes=[("Python", "*.py"), ("Todos", "*.*")],
+            )
+            if not script:
+                return
+            try:
+                if os.path.commonpath((os.path.abspath(project),
+                                       os.path.abspath(script))) != os.path.abspath(project):
+                    messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.")
+                    return
+            except ValueError:
+                messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.")
+                return
+
+        output = tk.Toplevel(self.root)
+        output.title(f"Ejecución: {os.path.relpath(script, project)}")
+        output.geometry("760x440")
+        output.transient(self.root)
+        frame = ttk.Frame(output, padding=8)
+        frame.pack(fill="both", expand=True)
+        text = tk.Text(frame, wrap="none", font=("Consolas", 10), state="disabled")
+        scrollbar = ttk.Scrollbar(frame, orient="vertical", command=text.yview)
+        text.configure(yscrollcommand=scrollbar.set)
+        text.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+        controls = ttk.Frame(output, padding=(8, 0, 8, 6))
+        controls.pack(fill="x")
+        command = tk.StringVar()
+        input_entry = ttk.Entry(controls, textvariable=command)
+        input_entry.pack(side="left", fill="x", expand=True)
+        send_button = ttk.Button(controls, text="Enviar")
+        send_button.pack(side="left", padx=(6, 0))
+        stop_button = ttk.Button(controls, text="Detener", state="disabled")
+        stop_button.pack(side="left", padx=(6, 0))
+        status = tk.StringVar(value="Preparando el Python independiente…")
+        ttk.Label(output, textvariable=status, anchor="w", padding=(8, 4)).pack(fill="x")
+        state = {"process": None, "events": queue.Queue()}
+
+        def append_output(content: str):
+            text.configure(state="normal")
+            text.insert("end", content)
+            text.configure(state="disabled")
+            text.see("end")
+
+        def send_input(_event=None):
+            process = state["process"]
+            if not process or process.poll() is not None:
+                return
+            try:
+                process.stdin.write(command.get() + "\n")
+                process.stdin.flush()
+                command.set("")
+            except (OSError, ValueError):
+                status.set("El programa ya no acepta entrada.")
+            return "break"
+
+        def stop_program():
+            process = state["process"]
+            if process and process.poll() is None:
+                process.terminate()
+                status.set("Deteniendo el programa…")
+
+        input_entry.bind("<Return>", send_input)
+        send_button.configure(command=send_input)
+        stop_button.configure(command=stop_program)
+
+        def close_output():
+            stop_program()
+            output.destroy()
+
+        output.protocol("WM_DELETE_WINDOW", close_output)
+
+        def execute():
+            runtime = PythonRuntime(PYTHON_EXECUTABLE, LIBRARIES_DIR)
+            version = runtime.ensure_installed()
+            return version, runtime.start_script(script, working_directory=project)
+
+        def finished(result, error):
+            if not output.winfo_exists():
+                return
+            if error:
+                append_output(str(error))
+                status.set("No se pudo ejecutar el programa.")
+            else:
+                version, process = result
+                state["process"] = process
+                self._running_processes.add(process)
+                status.set(f"Python {version} · programa en ejecucion")
+                input_entry.focus_set()
+
+                def read_output():
+                    for line in process.stdout:
+                        state["events"].put(("output", line))
+                    state["events"].put(("exit", process.wait()))
+
+                threading.Thread(target=read_output, daemon=True).start()
+
+                def poll_output():
+                    if not output.winfo_exists():
+                        return
+                    while True:
+                        try:
+                            kind, value = state["events"].get_nowait()
+                        except queue.Empty:
+                            break
+                        if kind == "output":
+                            append_output(value)
+                        else:
+                            self._running_processes.discard(process)
+                            input_entry.configure(state="disabled")
+                            send_button.configure(state="disabled")
+                            stop_button.configure(state="disabled")
+                            status.set(
+                                f"Python {version} · codigo de salida {value}"
+                            )
+                    if process.poll() is None:
+                        stop_button.configure(state="normal")
+                    if process.poll() is None or not state["events"].empty():
+                        output.after(50, poll_output)
+
+                output.after(50, poll_output)
+
+        self.log_status(f"Ejecutando {os.path.basename(script)}…")
+        self._run_async(execute, finished)
 
     def save_file(self, text=None, save_as: bool = False):
         """Guarda y devuelve el widget editor vigente (o None si se cancela)."""
@@ -1853,6 +2153,9 @@ class TurboPyApp:
                 if answer:
                     if self.editor.save(text) is None:
                         return
+        for process in tuple(self._running_processes):
+            if process.poll() is None:
+                process.terminate()
         self.root.destroy()
 
     # -- análisis -----------------------------------------------------------------
