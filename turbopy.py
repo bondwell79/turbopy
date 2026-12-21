@@ -1274,7 +1274,17 @@ class AnalysisPanel(ttk.Frame):
         top = 72
         positions = {}
         card_font = tkfont.Font(root=canvas, family="Segoe UI", size=10)
+        card_hover_font = tkfont.Font(
+            root=canvas, family="Segoe UI", size=10, weight="bold")
         relation_font = tkfont.Font(root=canvas, family="Segoe UI", size=9)
+        relation_hover_font = tkfont.Font(
+            root=canvas, family="Segoe UI", size=9, weight="bold")
+
+        def restore_diagram_layers():
+            canvas.tag_raise("diagram-edge-label")
+            canvas.tag_raise("diagram-edge")
+            canvas.tag_raise("diagram-node")
+            canvas.tag_raise("diagram-heading")
 
         def wrap_line(text):
             lines = []
@@ -1325,10 +1335,10 @@ class AnalysisPanel(ttk.Frame):
                 fill, outline = ("#fff3d6", "#bd8a29") if level == 0 else (
                     ("#f0edff", "#8474b8") if level < 0 else ("#e9f5f2", "#539484"))
                 text_color = "#202938"
-            canvas.create_rectangle(
+            rectangle = canvas.create_rectangle(
                 x, y, x + box_width, y + height, fill=fill,
                 outline=outline, width=2, tags=("diagram-node", tag))
-            canvas.create_text(
+            text = canvas.create_text(
                 x + box_width / 2, y + height / 2,
                 text="\n".join(card_lines(fn)), width=text_width,
                 justify="center", fill=text_color,
@@ -1339,10 +1349,41 @@ class AnalysisPanel(ttk.Frame):
                 tag, "<Button-1>",
                 lambda event, path=path, fn=fn: self.app.editor.jump_to(
                     path, fn.lineno, fn.end_lineno))
-            canvas.tag_bind(tag, "<Enter>",
-                            lambda event: canvas.configure(cursor="hand2"))
-            canvas.tag_bind(tag, "<Leave>",
-                            lambda event: canvas.configure(cursor=""))
+
+            if dark:
+                hover_fill, hover_outline = (
+                    ("#5a4a2d", "#ffe2a0") if level == 0 else
+                    (("#49425f", "#ddd5ff") if level < 0 else
+                     ("#34564e", "#c6f5e9")))
+            else:
+                hover_fill, hover_outline = (
+                    ("#ffe3a3", "#9b6810") if level == 0 else
+                    (("#ded6ff", "#62518e") if level < 0 else
+                     ("#ccece3", "#327566")))
+
+            def highlight_node(event, tag=tag, rectangle=rectangle, text=text,
+                               fill=fill, outline=outline,
+                               hover_fill=hover_fill,
+                               hover_outline=hover_outline,
+                               text_color=text_color):
+                canvas.itemconfigure(rectangle, fill=hover_fill,
+                                     outline=hover_outline, width=3)
+                canvas.itemconfigure(text, fill=text_color,
+                                     font=card_hover_font)
+                canvas.tag_raise(tag)
+                canvas.configure(cursor="hand2")
+
+            def unhighlight_node(event, rectangle=rectangle, text=text,
+                                 fill=fill, outline=outline,
+                                 text_color=text_color):
+                canvas.itemconfigure(rectangle, fill=fill, outline=outline,
+                                     width=2)
+                canvas.itemconfigure(text, fill=text_color, font=card_font)
+                canvas.configure(cursor="")
+                restore_diagram_layers()
+
+            canvas.tag_bind(tag, "<Enter>", highlight_node)
+            canvas.tag_bind(tag, "<Leave>", unhighlight_node)
 
         min_level, max_level = min(layers), max(layers)
         column_x = {level: 24 + (level - min_level) * (box_width + column_gap)
@@ -1361,7 +1402,7 @@ class AnalysisPanel(ttk.Frame):
                 add_function(fn, column_x[level], current_y, key, level)
                 current_y += card_height(fn) + gap
 
-        for source, destination, label in edges:
+        for edge_index, (source, destination, label) in enumerate(edges):
             sx, sy, sw, sh = positions[id(source)]
             dx, dy, _, dh = positions[id(destination)]
             source_x, destination_x = ((sx + sw, dx) if dx >= sx else (sx, dx + sw))
@@ -1387,22 +1428,44 @@ class AnalysisPanel(ttk.Frame):
             label_width = min(320, max(relation_font.measure(line)
                                        for line in label_lines) + 10)
             label_height = relation_font.metrics("linespace") * len(label_lines) + 6
-            canvas.create_rectangle(
+            label_tag = f"diagram-edge-label-{edge_index}"
+            label_rect = canvas.create_rectangle(
                 label_x - label_width / 2, label_y - label_height / 2,
                 label_x + label_width / 2, label_y + label_height / 2,
                 fill="#373b42" if dark else "#f7f8fa", outline="",
-                tags=("diagram-edge-label",))
-            canvas.create_text(
+                tags=("diagram-edge-label", label_tag))
+            label_item = canvas.create_text(
                 label_x, label_y, text=label_text,
                 fill="#e2e7ef" if dark else "#45546b",
                 font=relation_font, width=310, justify="center",
-                tags=("diagram-edge-label",))
+                tags=("diagram-edge-label", label_tag))
+
+            label_fill = "#373b42" if dark else "#f7f8fa"
+            label_text_color = "#e2e7ef" if dark else "#45546b"
+
+            def highlight_label(event, label_tag=label_tag,
+                                label_rect=label_rect, label_item=label_item):
+                canvas.itemconfigure(
+                    label_rect, fill="#62532f" if dark else "#fff0bd",
+                    outline="#d6ad61" if dark else "#bd8a29", width=2)
+                canvas.itemconfigure(label_item, font=relation_hover_font)
+                canvas.tag_raise(label_tag)
+
+            def unhighlight_label(event, label_rect=label_rect,
+                                  label_item=label_item,
+                                  label_fill=label_fill,
+                                  label_text_color=label_text_color):
+                canvas.itemconfigure(label_rect, fill=label_fill, outline="",
+                                     width=1)
+                canvas.itemconfigure(label_item, fill=label_text_color,
+                                     font=relation_font)
+                restore_diagram_layers()
+
+            canvas.tag_bind(label_tag, "<Enter>", highlight_label)
+            canvas.tag_bind(label_tag, "<Leave>", unhighlight_label)
 
         canvas.tag_lower("all")
-        canvas.tag_raise("diagram-edge-label")
-        canvas.tag_raise("diagram-edge")
-        canvas.tag_raise("diagram-node")
-        canvas.tag_raise("diagram-heading")
+        restore_diagram_layers()
         width = 48 + (max_level - min_level + 1) * (box_width + column_gap)
         height = max(stack_heights.values()) + top + 24
         canvas.configure(scrollregion=(
