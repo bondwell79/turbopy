@@ -1380,6 +1380,8 @@ class ProjectSearchDialog(tk.Toplevel):
         self.app = app
         self.title("Buscar en el proyecto")
         self.geometry("620x420")
+        self.transient(master)
+        self.attributes("-topmost", True)
 
         frm = ttk.Frame(self, padding=8)
         frm.pack(fill="both", expand=True)
@@ -1394,9 +1396,11 @@ class ProjectSearchDialog(tk.Toplevel):
 
         self.results = tk.Listbox(frm, font=("Consolas", 9))
         self.results.pack(fill="both", expand=True, pady=6)
-        self.results.bind("<Double-Button-1>", self.open_result)
+        self.results.bind("<ButtonRelease-1>", self.open_result)
+        self.results.bind("<Return>", self.open_result)
         self.status = ttk.Label(frm, text="")
         self.status.pack(anchor="w")
+        self.lift()
 
     def run_search(self):
         self.results.delete(0, "end")
@@ -1406,18 +1410,30 @@ class ProjectSearchDialog(tk.Toplevel):
         if not query or not root:
             return
         count = 0
+        pattern = re.compile(re.escape(query), re.IGNORECASE)
+        open_editors = {
+            os.path.normcase(os.path.abspath(path)): editor
+            for path, editor in self.app.editor.pages.items()
+            if not path.startswith("<sin título")
+        }
         for path in analyzer.iter_project_files(root):
             if not path.lower().endswith(analyzer.PY_SUFFIXES):
                 continue
             try:
-                with open(path, "r", encoding="utf-8", errors="replace") as fh:
-                    for lineno, line in enumerate(fh, 1):
-                        if query.lower() in line.lower():
-                            rel = os.path.relpath(path, root)
-                            self._hits.append((path, lineno))
-                            self.results.insert(
-                                "end", f"{rel}:{lineno}: {line.strip()[:90]}")
-                            count += 1
+                editor = open_editors.get(os.path.normcase(os.path.abspath(path)))
+                if editor is not None:
+                    lines = editor.get("1.0", "end-1c").splitlines()
+                else:
+                    with open(path, "r", encoding="utf-8", errors="replace") as fh:
+                        lines = fh.read().splitlines()
+                for lineno, line in enumerate(lines, 1):
+                    match = pattern.search(line)
+                    if match:
+                        rel = os.path.relpath(path, root)
+                        self._hits.append((path, lineno, match.start(), match.end()))
+                        self.results.insert(
+                            "end", f"{rel}:{lineno}:{match.start() + 1}: {line.strip()[:90]}")
+                        count += 1
             except OSError:
                 continue
         self.status.configure(text=f"{count} coincidencia(s)")
@@ -1426,9 +1442,17 @@ class ProjectSearchDialog(tk.Toplevel):
         sel = self.results.curselection()
         if not sel:
             return
-        path, lineno = self._hits[sel[0]]
+        path, lineno, column, end_column = self._hits[sel[0]]
         editor = self.app.open_file(path)
-        self._scroll_visible(f"{lineno}.0")
+        editor.tag_remove("search-match", "1.0", "end")
+        editor.tag_remove("sel", "1.0", "end")
+        start = f"{lineno}.{column}"
+        end = f"{start}+{end_column - column}c"
+        editor.tag_add("search-match", start, end)
+        editor.tag_add("sel", start, end)
+        editor.tag_raise("search-match")
+        editor.mark_set("insert", start)
+        self.app._scroll_visible(start)
 
 
 # ---------------------------------------------------------------------------
