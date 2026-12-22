@@ -1,8 +1,9 @@
 # -*- coding: utf-8 -*-
-"""Autocompletado explícito del editor mediante un endpoint LLM compatible."""
+"""Autocompletado y explicación de código mediante un endpoint LLM compatible."""
 
 import json
 import os
+import queue
 import threading
 import urllib.request
 
@@ -14,6 +15,10 @@ _api = None
 _settings = {}
 _binding_id = None
 _modified_binding_id = None
+_analysis_binding_id = None
+_project_binding_id = None
+_analysis_button = None
+_analysis_request_number = 0
 _preview = None
 _request_number = 0
 _auto_jobs = {}
@@ -137,14 +142,22 @@ def _extract_completion(data):
         choice = choices[0]
         if isinstance(choice, dict):
             message = choice.get("message")
-            if isinstance(message, dict) and isinstance(message.get("content"), str):
-                return message["content"]
+            if isinstance(message, dict):
+                content = message.get("content")
+                if isinstance(content, str):
+                    return content
+                if isinstance(content, list):
+                    parts = [part.get("text", "") for part in content
+                             if isinstance(part, dict)]
+                    text = "".join(part for part in parts if isinstance(part, str))
+                    if text:
+                        return text
             if isinstance(choice.get("text"), str):
                 return choice["text"]
     for key in ("response", "generated_text", "completion"):
         if isinstance(data.get(key), str):
             return data[key]
-    raise ValueError("La respuesta no contiene texto de autocompletado")
+    raise ValueError("La respuesta no contiene texto")
 
 
 def _request_completion(source, cursor_offset):
@@ -182,6 +195,205 @@ def _request_completion(source, cursor_offset):
     if not completion:
         raise ValueError("El endpoint devolvió una sugerencia vacía")
     return completion[:4000]
+
+
+def _request_analysis(source):
+    prompt = (
+        "Analiza y explica en español el siguiente código Python. Explica su "
+        "propósito, el flujo paso a paso, los datos de entrada y salida, y los "
+        "posibles errores o casos límite relevantes. Distingue los hechos de "
+        "las suposiciones y no inventes comportamiento que no aparezca en el "
+        "código. Responde en texto claro y conciso, sin repetir el código. "
+        "Usa exclusivamente el fragmento proporcionado, sin inferir contexto "
+        "anterior ni posterior.\n\nCódigo seleccionado:\n"
+        f"```python\n{source}\n```"
+    )
+    body = json.dumps({
+        "model": _settings["model"],
+        "messages": [{"role": "user", "content": prompt}],
+        "max_tokens": 800,
+        "temperature": 0.2,
+        "stream": False,
+    }).encode("utf-8")
+    headers = {
+        "Content-Type": "application/json",
+        "User-Agent": (
+            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+            "AppleWebKit/537.36 (KHTML, like Gecko) "
+            "Chrome/131.0.0.0 Safari/537.36"
+        ),
+    }
+    if _settings["api_key"]:
+        headers["Authorization"] = f"Bearer {_settings['api_key']}"
+    request = urllib.request.Request(
+        _settings["endpoint"], data=body, headers=headers, method="POST")
+    with urllib.request.urlopen(request, timeout=45) as response:
+        data = json.loads(response.read().decode("utf-8"))
+    result = _extract_completion(data).strip()
+    if not result:
+        raise ValueError("El endpoint devolvió un análisis vacío")
+    return result[:12000]
+
+
+def _selected_analysis_target(panel, item):
+    node = panel._nodes.get(item)
+    if not node:
+        return None
+    if node[0] == "function":
+        target = node[1]
+    elif node[0] == "block":
+        fa = panel._find_file(node[1])
+        target = next((fn for fn in fa.blocks if fn.lineno == node[2]), None) \
+            if fa else None
+    else:
+        return None
+    if target is None:
+        return None
+
+    project_path = _api.get_project_path()
+    if not project_path:
+        return None
+    path = os.path.join(project_path, target.filename)
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as source_file:
+            lines = source_file.read().splitlines()
+    except OSError as exc:
+        _api.status(f"No se pudo leer el código seleccionado: {exc}")
+        return None
+    code = "\n".join(lines[max(0, target.lineno - 1):target.end_lineno])
+    if not code.strip():
+        _api.status("No hay código disponible para analizar")
+        return None
+    return target, code
+
+
+def _set_analysis_result(detail, text):
+    start = "_turbopy_llm_analysis_start"
+    end = "_turbopy_llm_analysis_end"
+    detail.configure(state="normal")
+    detail.delete(start, end)
+    detail.mark_set(start, "end-1c")
+    detail.mark_gravity(start, "left")
+    detail.insert(start, text + "\n", "detail-body")
+    detail.mark_set(end, f"{start}+{len(text) + 1}c")
+    detail.configure(state="disabled")
+
+
+def _analyze_selected(panel, item, target, code, button):
+    global _analysis_request_number
+    _analysis_request_number += 1
+    request_number = _analysis_request_number
+    detail = panel.detail
+    button.configure(state="disabled")
+    _set_analysis_result(detail, "Analizando código…")
+    _api.status("Analizando el código seleccionado con el endpoint LLM…")
+    result_queue = queue.Queue(maxsize=1)
+
+    def worker():
+        try:
+            result = _request_analysis(code)
+            error = None
+        except Exception as exc:
+            result = None
+            error = str(exc)
+        result_queue.put((result, error))
+
+    def poll_result():
+        if (request_number != _analysis_request_number
+                or panel.tree.focus() != item):
+            return
+        try:
+            result, error = result_queue.get_nowait()
+        except queue.Empty:
+            try:
+                _api._app.root.after(100, poll_result)
+            except (tk.TclError, RuntimeError):
+                pass
+            return
+
+        if error:
+            message = f"No se pudo completar el análisis: {error[:300]}"
+            _api.status(message)
+        else:
+            message = result
+            _api.status("Análisis con inteligencia artificial completado")
+        try:
+            if not detail.winfo_exists():
+                return
+            _set_analysis_result(detail, message)
+            button.configure(state="normal")
+        except Exception as exc:
+            _api.status(f"No se pudo mostrar el análisis: {exc}")
+            try:
+                detail.configure(state="normal")
+                detail.insert("end", f"\nError al mostrar el análisis: {exc}\n",
+                              "detail-body")
+                detail.configure(state="disabled")
+            except tk.TclError:
+                pass
+
+    threading.Thread(target=worker, daemon=True).start()
+    _api._app.root.after(100, poll_result)
+
+
+def _render_analysis_section(panel, item):
+    global _analysis_button
+    if panel.tree.focus() != item:
+        return
+    selected = _selected_analysis_target(panel, item)
+    if selected is None:
+        return
+    target, code = selected
+    detail = panel.detail
+    start = "_turbopy_llm_analysis_start"
+    end = "_turbopy_llm_analysis_end"
+    detail.configure(state="normal")
+    for mark in (start, end):
+        detail.mark_unset(mark)
+    detail.insert("end", "\nAnálisis con inteligencia artificial\n".upper(),
+                  "detail-section")
+    button = ttk.Button(
+        detail, text="Analizar de nuevo",
+        command=lambda: _analyze_selected(panel, item, target, code, button))
+    detail.window_create("end", window=button, align="center")
+    detail.insert("end", "\n")
+    detail.mark_set(start, "end-1c")
+    detail.mark_gravity(start, "left")
+    detail.insert(start, "Preparando el análisis…\n",
+                  "detail-body")
+    detail.mark_set(end, "end-1c")
+    detail.configure(state="disabled")
+    _analysis_button = button
+    _analyze_selected(panel, item, target, code, button)
+
+
+def _on_analysis_selection(event):
+    global _analysis_request_number, _analysis_button
+    panel = _api._app.analysis_panel
+    tree = event.widget
+    item = tree.focus()
+    _analysis_request_number += 1
+    if _analysis_button is not None:
+        try:
+            _analysis_button.destroy()
+        except tk.TclError:
+            pass
+        _analysis_button = None
+    try:
+        tree.after_idle(lambda: _render_analysis_section(panel, item))
+    except tk.TclError:
+        pass
+
+
+def _clear_analysis_section(event=None):
+    global _analysis_request_number, _analysis_button
+    _analysis_request_number += 1
+    if _analysis_button is not None:
+        try:
+            _analysis_button.destroy()
+        except tk.TclError:
+            pass
+        _analysis_button = None
 
 
 def _clear_preview(unset_anchor=True, suppress_edit=False):
@@ -383,12 +595,17 @@ def _on_editor_modified(event):
 
 def init(api):
     global _api, _settings, _binding_id, _modified_binding_id
+    global _analysis_binding_id, _project_binding_id
     _api = api
     _settings = _load_settings()
     root = api._app.root
     _binding_id = root.bind_all("<Control-space>", _complete, add="+")
     _modified_binding_id = root.bind_all(
         "<<Modified>>", _on_editor_modified, add="+")
+    _analysis_binding_id = api._app.analysis_panel.tree.bind(
+        "<<TreeviewSelect>>", _on_analysis_selection, add="+")
+    _project_binding_id = root.bind(
+        "<<TurboPyProjectAnalysisRebuilt>>", _clear_analysis_section, add="+")
     api.register_menu_item("LLM ▸ Configurar endpoint…", _configure_endpoint)
     api.register_menu_item("LLM ▸ Solicitar autocompletado (Ctrl+Espacio)",
                            _complete)
@@ -397,6 +614,8 @@ def init(api):
 
 def shutdown(api):
     global _request_number, _binding_id, _modified_binding_id
+    global _analysis_binding_id, _project_binding_id
+    _clear_analysis_section()
     _request_number += 1
     _clear_preview()
     _cancel_auto_jobs()
@@ -416,4 +635,18 @@ def shutdown(api):
         except tk.TclError:
             pass
         _modified_binding_id = None
+    if _analysis_binding_id:
+        try:
+            api._app.analysis_panel.tree.unbind(
+                "<<TreeviewSelect>>", _analysis_binding_id)
+        except tk.TclError:
+            pass
+        _analysis_binding_id = None
+    if _project_binding_id:
+        try:
+            api._app.root.unbind(
+                "<<TurboPyProjectAnalysisRebuilt>>", _project_binding_id)
+        except tk.TclError:
+            pass
+        _project_binding_id = None
     api.log("plugin «llms» descargado")

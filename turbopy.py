@@ -40,7 +40,7 @@ from core.plugin_manager import PluginManager, PluginInfo, TurboPyAPI
 from core.python_runtime import PythonRuntime
 
 APP_NAME = "turbopy"
-APP_VERSION = "1.0.1"
+APP_VERSION = "1.0.2"
 AUTHOR = "Rubén Pastor"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROGRAM_DIR = (os.path.dirname(os.path.abspath(sys.executable))
@@ -158,6 +158,8 @@ class PythonText(tk.Text):
         self.tag_configure("sel", background="#add6ff")
         self.tag_configure("search-match", background="#ffd866",
                            foreground="#202124")
+        self.tag_configure("selection-match", background="#ffd866",
+                           foreground="#202124")
         self.tag_configure("code-jump", background="#fff0a8")
         self._context_menu = tk.Menu(self, tearoff=0)
         self._context_menu.add_command(
@@ -168,6 +170,8 @@ class PythonText(tk.Text):
             label="Pegar", command=lambda: self.event_generate("<<Paste>>"))
         self._context_menu.add_separator()
         self._context_menu.add_command(
+            label="Mostrar en el explorador", command=self._show_in_explorer)
+        self._context_menu.add_command(
             label="Cerrar submenú", command=self._context_menu.unpost)
         named = self._fonts
         for name, (color, extra) in STYLE_COLORS.items():
@@ -177,6 +181,8 @@ class PythonText(tk.Text):
                 cfg["font"] = named.get(font_key, named["normal"])
             self.tag_configure(name, **cfg)
         self.tag_raise("search-match")
+        self.tag_raise("selection-match")
+        self.tag_raise("sel")
 
         vsb = ttk.Scrollbar(master, orient="vertical", command=self.yview)
         hsb = ttk.Scrollbar(master, orient="horizontal", command=self.xview)
@@ -224,11 +230,16 @@ class PythonText(tk.Text):
         self.configure(background=palette["editor_bg"],
                        foreground=palette["editor_fg"],
                        insertbackground=palette["editor_fg"],
-                       selectbackground=palette["selection"])
+                       selectbackground=palette["selection"],
+                       selectforeground=palette["selection_fg"])
         self._line_numbers.configure(background=palette["gutter_bg"])
         self._gutter_foreground = palette["gutter_fg"]
-        self.tag_configure("sel", background=palette["selection"])
+        self.tag_configure("sel", background=palette["selection"],
+                           foreground=palette["selection_fg"])
         self.tag_configure("search-match", background=palette["search_match"],
+                           foreground=palette["editor_fg"])
+        self.tag_configure("selection-match",
+                           background=palette["search_match"],
                            foreground=palette["editor_fg"])
         self.tag_configure("code-jump", background=palette["code_jump"])
         for name, (light_color, _extra) in STYLE_COLORS.items():
@@ -260,6 +271,7 @@ class PythonText(tk.Text):
         self.tag_add("code-jump", f"{start_line}.0",
                      f"{end_line}.0 lineend +1c")
         self.tag_raise("code-jump")
+        self.tag_raise("sel")
         self.mark_set("insert", f"{start_line}.0")
         self.see(f"{start_line}.0")
         self.focus_set()
@@ -337,6 +349,7 @@ class PythonText(tk.Text):
     def _on_key_release(self, event=None):
         if event and event.keysym == "Return":
             self._auto_indent()
+        self._update_selection_matches()
         self.app.update_cursor_position()
 
     def _auto_indent(self):
@@ -359,7 +372,32 @@ class PythonText(tk.Text):
         self.app.editor_modified_changed()
 
     def _on_button_release(self, event=None):
+        self._update_selection_matches()
         self.app.update_cursor_position()
+
+    def _update_selection_matches(self):
+        self.tag_remove("selection-match", "1.0", "end")
+        try:
+            selected = self.get("sel.first", "sel.last")
+        except tk.TclError:
+            return
+        if not selected:
+            return
+
+        content = self.get("1.0", "end-1c")
+        ranges = []
+        pos = 0
+        while True:
+            pos = content.find(selected, pos)
+            if pos < 0:
+                break
+            ranges.extend((f"1.0+{pos}c",
+                           f"1.0+{pos + len(selected)}c"))
+            pos += len(selected)
+        if ranges:
+            self.tag_add("selection-match", *ranges)
+            self.tag_raise("selection-match")
+            self.tag_raise("sel")
 
     def _on_context_menu(self, event):
         has_selection = bool(self.tag_ranges("sel"))
@@ -372,6 +410,13 @@ class PythonText(tk.Text):
         finally:
             self._context_menu.grab_release()
         return "break"
+
+    def _show_in_explorer(self):
+        path = self.app.editor._path_of(self)
+        if not path or path.startswith("<sin título"):
+            self.app.log_status("Este archivo no pertenece a un proyecto analizado.")
+            return
+        self.app.analysis_panel.select_function_at(path, self._current_line())
 
     def _on_wheel(self, event):
         if event.state & 0x0004:  # Ctrl => zoom
@@ -1560,6 +1605,34 @@ class AnalysisPanel(ttk.Frame):
         return next((f for f in self.project_analysis.files
                      if f.relpath == relpath), None)
 
+    def select_function_at(self, path: str, lineno: int):
+        if self.project_analysis is None:
+            self.app.log_status("No hay un proyecto analizado.")
+            return
+        path = os.path.normcase(os.path.abspath(path))
+        matches = []
+        for item, node in self._nodes.items():
+            if node[0] != "function":
+                continue
+            fn = node[1]
+            fn_path = os.path.normcase(os.path.abspath(
+                os.path.join(self.project_analysis.root, fn.filename)))
+            if fn_path == path and fn.lineno <= lineno <= fn.end_lineno:
+                matches.append((fn.end_lineno - fn.lineno, item))
+        if not matches:
+            self.app.log_status("No hay ninguna función en la línea del cursor.")
+            return
+
+        item = min(matches)[1]
+        parent = self.tree.parent(item)
+        while parent:
+            self.tree.item(parent, open=True)
+            parent = self.tree.parent(parent)
+        self.tree.selection_set(item)
+        self.tree.focus(item)
+        self.tree.see(item)
+        self.tree.focus_set()
+
     def _set_detail(self, title: str, eyebrow: str = "", signature: str = "",
                     facts=(), sections=()):
         self.detail.configure(state="normal")
@@ -1739,6 +1812,7 @@ class SearchDialog(tk.Toplevel):
         editor.tag_add("search-match", pos, end)
         editor.tag_add("sel", pos, end)
         editor.tag_raise("search-match")
+        editor.tag_raise("sel")
         self._matched_editor = editor
         editor.mark_set("insert", pos)
         editor.see(pos)
@@ -1887,6 +1961,7 @@ class ProjectSearchDialog(tk.Toplevel):
         editor.tag_add("search-match", start, end)
         editor.tag_add("sel", start, end)
         editor.tag_raise("search-match")
+        editor.tag_raise("sel")
         editor.mark_set("insert", start)
         self.app._scroll_visible(start)
 
@@ -2346,7 +2421,8 @@ class TurboPyApp:
                 "tab_selected_fg": "#ffffff",
                 "editor_bg": "#1e1e1e", "editor_fg": "#d4d4d4",
                 "gutter_bg": "#252526", "gutter_fg": "#858585",
-                "selection": "#264f78", "search_match": "#613214",
+                "selection": "#264f78", "selection_fg": "#00ffff",
+                "search_match": "#613214",
                 "code_jump": "#4b4b22",
                 "syntax": {
                     "keyword": "#569cd6", "builtin": "#4ec9b0",
@@ -2365,7 +2441,8 @@ class TurboPyApp:
             "tab_selected_fg": "#202124",
             "editor_bg": "#ffffff", "editor_fg": "#202124",
             "gutter_bg": "#f3f3f3", "gutter_fg": "#8a8a8a",
-            "selection": "#add6ff", "search_match": "#ffd866",
+            "selection": "#add6ff", "selection_fg": "#000000",
+            "search_match": "#ffd866",
             "code_jump": "#fff0a8", "syntax": {},
         }
 
