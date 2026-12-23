@@ -8,6 +8,7 @@ import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
 
+from core.python_runtime import PythonRuntime
 from plugins import llms
 
 
@@ -410,6 +411,22 @@ class AgentToolTests(unittest.TestCase):
         self.assertEqual(command, [
             "python.exe", "-I", "-S", "-m", "py_compile", "source.py",
         ])
+
+    def test_runtime_can_start_agent_script_without_console_window(self):
+        with tempfile.TemporaryDirectory() as directory:
+            executable = os.path.join(directory, "python.exe")
+            script = os.path.join(directory, "script.py")
+            for path in (executable, script):
+                with open(path, "w", encoding="utf-8"):
+                    pass
+            runtime = PythonRuntime(executable, directory)
+
+            with patch("core.python_runtime.subprocess.Popen") as popen:
+                runtime.start_script(script, directory, hide_window=True)
+
+            expected_flags = (getattr(subprocess, "CREATE_NO_WINDOW", 0)
+                              if os.name == "nt" else 0)
+            self.assertEqual(popen.call_args.kwargs["creationflags"], expected_flags)
 
     def test_isolated_py_compile_does_not_load_project_sitecustomize(self):
         with tempfile.TemporaryDirectory() as parent:

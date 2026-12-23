@@ -137,7 +137,8 @@ class PythonRuntime:
         return result.returncode, result.stdout
 
     def start_script(self, script_path: str,
-                     working_directory: str | None = None) -> subprocess.Popen:
+                     working_directory: str | None = None,
+                     hide_window: bool = False) -> subprocess.Popen:
         """Inicia un programa con entrada/salida conectadas a la consola del editor."""
         if not os.path.isfile(self.executable):
             raise RuntimeError("Python de TurboPy todavia no esta instalado.")
@@ -148,6 +149,8 @@ class PythonRuntime:
             stdin=subprocess.PIPE, stdout=subprocess.PIPE,
             stderr=subprocess.STDOUT, text=True, encoding="utf-8",
             errors="replace", bufsize=1,
+            creationflags=(subprocess.CREATE_NO_WINDOW
+                           if hide_window and os.name == "nt" else 0),
         )
 
     def list_packages(self) -> list[dict[str, str]]:

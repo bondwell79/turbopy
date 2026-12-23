@@ -1470,7 +1470,9 @@ class AgentChatPanel(ttk.Frame):
                             cwd=temp_dir,
                             env=runtime._environment(temp_dir),
                             stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
-                            text=True, encoding="utf-8", errors="replace"))
+                            text=True, encoding="utf-8", errors="replace",
+                            creationflags=(subprocess.CREATE_NO_WINDOW
+                                           if os.name == "nt" else 0)))
                     output, _ = self._communicate_tool_process(process, 120)
                     output = output.replace(compile_path, path).strip()
                     status = "correcta" if process.returncode == 0 else "falló"
@@ -1478,7 +1480,8 @@ class AgentChatPanel(ttk.Frame):
             else:
                 process = self._start_tool_process(
                     session, request,
-                    lambda: runtime.start_script(path, session["project"]))
+                    lambda: runtime.start_script(
+                        path, session["project"], hide_window=True))
                 output, timed_out = self._communicate_tool_process(process, 90)
                 if timed_out:
                     result = f"Ejecución detenida tras superar 90 segundos.\n{output}"
