@@ -38,6 +38,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from core import analyzer
 from core.plugin_manager import PluginManager, PluginInfo, TurboPyAPI
 from core.python_runtime import PythonRuntime
+from core.step_debugger import ProjectSimulator
 
 APP_NAME = "turbopy"
 APP_VERSION = "1.0.2"
@@ -1877,6 +1878,192 @@ class SearchDialog(tk.Toplevel):
         self.app.log_status(f"Reemplazos realizados: {count}")
 
 
+class StepDebuggerDialog(tk.Toplevel):
+    """Navegador de la simulacion estatica de un proyecto."""
+
+    def __init__(self, master, app, script, *, autoplay=False):
+        super().__init__(master)
+        self.app = app
+        title = "Seguimiento de ejecución" if autoplay else "Ver paso a paso"
+        self.title(f"{title}: {os.path.basename(script)}")
+        self.geometry("860x560")
+        self.minsize(650, 400)
+        self.transient(master)
+        source_overrides = {
+            os.path.abspath(path): editor.get("1.0", "end-1c")
+            for path, editor in app.editor.pages.items()
+            if not path.startswith("<sin título")
+        }
+        self.steps = ProjectSimulator(app.project_path, script,
+                                     source_overrides).run()
+        self.index = 0
+        self._highlighted_editors = set()
+        self._closed = False
+        self._playing = autoplay
+        self._timer_id = None
+
+        frame = ttk.Frame(self, padding=10)
+        frame.pack(fill="both", expand=True)
+        ttk.Label(
+            frame,
+            text="Simulación estática: el proyecto no se ejecuta. "
+                 "Las llamadas externas y condiciones desconocidas se aproximan.",
+            wraplength=820,
+        ).pack(anchor="w", pady=(0, 8))
+
+        self.instruction = tk.Text(frame, height=4, wrap="word",
+                                   font=(app.editor_font_family, app.font_size),
+                                   state="disabled")
+        self.instruction.pack(fill="x", pady=(0, 8))
+
+        values_frame = ttk.LabelFrame(frame, text="Valores simulados", padding=6)
+        values_frame.pack(fill="both", expand=True)
+        self.values = ttk.Treeview(values_frame, columns=("value",),
+                                   show="tree headings", selectmode="browse")
+        self.values.heading("#0", text="Objeto")
+        self.values.heading("value", text="Valor")
+        self.values.column("#0", width=210, stretch=False)
+        self.values.column("value", width=560, stretch=True)
+        scrollbar = ttk.Scrollbar(values_frame, orient="vertical",
+                                  command=self.values.yview)
+        self.values.configure(yscrollcommand=scrollbar.set)
+        self.values.pack(side="left", fill="both", expand=True)
+        scrollbar.pack(side="right", fill="y")
+
+        controls = ttk.Frame(frame)
+        controls.pack(fill="x", pady=(8, 0))
+        self.previous_button = ttk.Button(controls, text="Atrás",
+                                          command=self.previous)
+        self.previous_button.pack(side="left")
+        self.next_button = ttk.Button(controls, text="Siguiente",
+                                      command=self.next)
+        self.next_button.pack(side="left", padx=(6, 0))
+        self.simulate_button = ttk.Button(controls, text="Simular",
+                                          command=self.simulate)
+        self.simulate_button.pack(side="left", padx=(12, 0))
+        self.pause_button = ttk.Button(controls, text="Pausar",
+                                       command=self.pause)
+        self.pause_button.pack(side="left", padx=(6, 0))
+        self.position = tk.StringVar()
+        ttk.Label(controls, textvariable=self.position).pack(side="left", padx=12)
+        ttk.Button(controls, text="Cerrar", command=self.close).pack(side="right")
+
+        self.protocol("WM_DELETE_WINDOW", self.close)
+        self.app._project_windows[self] = self.close
+        self.app._center_popup(self)
+        self.show_step()
+        self._update_playback_buttons()
+        if self._playing:
+            self._schedule_tick()
+
+    def show_step(self):
+        step = self.steps[self.index]
+        relative = os.path.relpath(step.path, self.app.project_path)
+        self.position.set(
+            f"Paso {self.index + 1} de {len(self.steps)} · {relative}:{step.line}"
+        )
+        self.instruction.configure(state="normal")
+        self.instruction.delete("1.0", "end")
+        self.instruction.insert("1.0", step.source or "(sin código fuente)")
+        if step.note:
+            self.instruction.insert("end", f"\n\n{step.note}")
+        self.instruction.configure(state="disabled")
+
+        self.values.delete(*self.values.get_children())
+        for name, value in sorted(step.values.items(),
+                                  key=lambda item: item[0].casefold()):
+            rendered = repr(value)
+            if len(rendered) > 700:
+                rendered = rendered[:697] + "..."
+            self.values.insert("", "end", text=name, values=(rendered,))
+        self.previous_button.configure(
+            state="normal" if self.index > 0 else "disabled")
+        self.next_button.configure(
+            state="normal" if self.index < len(self.steps) - 1 else "disabled")
+        editor = self.app.editor.jump_to(step.path, step.line, step.line)
+        self._highlighted_editors.add(editor)
+        self._update_playback_buttons()
+
+    def previous(self):
+        if self.index > 0:
+            self.index -= 1
+            self.show_step()
+
+    def next(self):
+        if self.index < len(self.steps) - 1:
+            self.index += 1
+            self.show_step()
+            if self._playing and self.index >= len(self.steps) - 1:
+                self._playing = False
+                self._cancel_tick()
+                self._update_playback_buttons()
+
+    def simulate(self):
+        if self._closed or self._playing or self.index >= len(self.steps) - 1:
+            return
+        self._playing = True
+        self._update_playback_buttons()
+        self._schedule_tick()
+
+    def pause(self):
+        if self._closed:
+            return
+        self._playing = False
+        self._cancel_tick()
+        self._update_playback_buttons()
+
+    def _schedule_tick(self):
+        if self._closed or not self._playing or self._timer_id is not None:
+            return
+        self._timer_id = self.after(1000, self._advance_automatically)
+
+    def _advance_automatically(self):
+        self._timer_id = None
+        if self._closed or not self._playing:
+            return
+        self.next()
+        if self.index >= len(self.steps) - 1:
+            self._playing = False
+            self._update_playback_buttons()
+        else:
+            self._schedule_tick()
+
+    def _cancel_tick(self):
+        if self._timer_id is None:
+            return
+        try:
+            self.after_cancel(self._timer_id)
+        except tk.TclError:
+            pass
+        self._timer_id = None
+
+    def _update_playback_buttons(self):
+        if self._closed:
+            return
+        self.simulate_button.configure(
+            state="disabled" if self._playing or self.index >= len(self.steps) - 1
+            else "normal")
+        self.pause_button.configure(
+            state="normal" if self._playing else "disabled")
+
+    def close(self):
+        if self._closed:
+            return
+        self._closed = True
+        self._playing = False
+        self._cancel_tick()
+        self.app._project_windows.pop(self, None)
+        for editor in self._highlighted_editors:
+            try:
+                editor.tag_remove("code-jump", "1.0", "end")
+            except tk.TclError:
+                pass
+        self._highlighted_editors.clear()
+        self.steps.clear()
+        if self.winfo_exists():
+            self.destroy()
+
+
 class ProjectSearchDialog(tk.Toplevel):
     """Buscar texto en todos los ficheros del proyecto."""
 
@@ -2769,6 +2956,10 @@ class TurboPyApp:
         proj_menu.add_separator()
         proj_menu.add_command(label="Ejecutar proyecto",
                               command=self.run_project)
+        proj_menu.add_command(label="Ver paso a paso",
+                              command=self.step_through_project)
+        proj_menu.add_command(label="Seguimiento de ejecución",
+                              command=self.follow_project_execution)
         proj_menu.add_command(label="Paquetes Python…",
                               command=self.manage_python_packages)
         proj_menu.add_separator()
@@ -3002,9 +3193,9 @@ class TurboPyApp:
         if self._require_project():
             PythonPackagesDialog(self.root, self)
 
-    def run_project(self):
+    def _select_project_script(self):
         if not self._require_project():
-            return
+            return None
 
         project = self.project_path
         editor = self.editor.current()
@@ -3013,7 +3204,7 @@ class TurboPyApp:
             script = None
         if script and editor._dirty:
             if not messagebox.askyesno(
-                    APP_NAME, "El fichero activo tiene cambios sin guardar. ¿Guardarlo antes de ejecutar?",
+                    APP_NAME, "El fichero activo tiene cambios sin guardar. ¿Guardarlo antes de continuar?",
                     parent=self.root):
                 return
             if self.save_file(editor) is None:
@@ -3039,17 +3230,42 @@ class TurboPyApp:
                 parent=self.root,
             )
             if not script:
-                return
+                return None
             try:
                 if os.path.commonpath((os.path.abspath(project),
                                        os.path.abspath(script))) != os.path.abspath(project):
                     messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.",
                                          parent=self.root)
-                    return
+                    return None
             except ValueError:
                 messagebox.showerror(APP_NAME, "El programa debe estar dentro del proyecto.",
                                      parent=self.root)
-                return
+                return None
+
+        return script
+
+    def step_through_project(self):
+        self._open_step_debugger()
+
+    def follow_project_execution(self):
+        self._open_step_debugger(autoplay=True)
+
+    def _open_step_debugger(self, *, autoplay=False):
+        script = self._select_project_script()
+        if not script:
+            return
+        try:
+            StepDebuggerDialog(self.root, self, script, autoplay=autoplay)
+        except (OSError, ValueError, SyntaxError) as exc:
+            messagebox.showerror(APP_NAME,
+                                 f"No se puede simular el programa: {exc}",
+                                 parent=self.root)
+
+    def run_project(self):
+        script = self._select_project_script()
+        if not script:
+            return
+        project = self.project_path
 
         external_modules = sorted(
             analyzer.external_libraries(analyzer.analyze_project(project))

@@ -11,8 +11,12 @@
   "window_geometry": "1920x989+-8+-8",
   "window_maximized": true,
   "window_state_saved": true,
-  "project_path": "",
-  "open_files": [],
-  "active_file": "",
-  "cursor_positions": {}
+  "project_path": "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python",
+  "open_files": [
+    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\test.py"
+  ],
+  "active_file": "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\test.py",
+  "cursor_positions": {
+    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\test.py": "82.0"
+  }
 }
