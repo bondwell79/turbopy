@@ -57,6 +57,25 @@ class AgentToolTests(unittest.TestCase):
                 self.assertEqual(loaded["max_tool_calls"], 64)
                 self.assertEqual(loaded["max_context_tokens"], 32768)
 
+    def test_skip_authorization_setting_loads_only_boolean_values(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = os.path.join(directory, "llms.json")
+            with open(settings_path, "w", encoding="utf-8") as settings_file:
+                json.dump({"skip_authorization": True}, settings_file)
+            with patch.object(llms, "_settings_path", return_value=settings_path):
+                self.assertTrue(llms._load_settings()["skip_authorization"])
+
+                with open(settings_path, "w", encoding="utf-8") as settings_file:
+                    json.dump({"skip_authorization": "true"}, settings_file)
+                self.assertFalse(llms._load_settings()["skip_authorization"])
+
+    def test_write_mode_defaults_to_global_and_rejects_unknown_values(self):
+        self.assertEqual(llms._configured_write_mode({}), "global")
+        for mode in llms._WRITE_MODES:
+            self.assertEqual(llms._configured_write_mode({"write_mode": mode}), mode)
+        self.assertEqual(
+            llms._configured_write_mode({"write_mode": "invalid"}), "global")
+
     def test_tool_call_limit_uses_configured_value_and_default(self):
         self.assertEqual(llms._configured_tool_call_limit({}), 64)
         self.assertEqual(llms._configured_tool_call_limit({"max_tool_calls": 128}), 128)
@@ -303,6 +322,7 @@ class AgentToolTests(unittest.TestCase):
         panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
         panel.app = SimpleNamespace(root=object(), python_executable="python.exe",
                                      libraries_dir="librerias")
+        panel.skip_authorization = SimpleNamespace(get=lambda: False)
         panel._ensure_active_project = lambda _session: None
         session = {"cancel": threading.Event()}
         request = {
@@ -329,6 +349,7 @@ class AgentToolTests(unittest.TestCase):
     def test_package_tool_cancellation_does_not_start_install(self):
         panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
         panel.app = SimpleNamespace(root=object())
+        panel.skip_authorization = SimpleNamespace(get=lambda: False)
         panel._ensure_active_project = lambda _session: None
         request = {
             "name": "desinstalar_libreria", "arguments": {"paquete": "requests"},
@@ -342,6 +363,69 @@ class AgentToolTests(unittest.TestCase):
         thread.assert_not_called()
         self.assertTrue(request["event"].is_set())
         self.assertIn("cancelada", request["result"])
+
+    def test_skip_authorization_bypasses_all_tool_confirmation_prompts(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.app = SimpleNamespace(root=object())
+        panel.skip_authorization = Mock(return_value=True)
+
+        with patch.object(llms.messagebox, "askyesno") as askyesno:
+            for title in ("Confirmar cambio de librerías", "Guardar cambios",
+                          "Confirmar ejecución"):
+                self.assertTrue(panel._authorize_tool(title, "Confirmar acción"))
+
+        askyesno.assert_not_called()
+
+    def test_shutdown_persists_skip_authorization_choice(self):
+        panel = SimpleNamespace(
+            skip_authorization=SimpleNamespace(get=lambda: True),
+            mode=SimpleNamespace(get=lambda: "fichero"),
+            close=Mock())
+        settings = dict(llms._DEFAULTS)
+        api = SimpleNamespace(
+            _app=SimpleNamespace(root=SimpleNamespace()), log=Mock())
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = os.path.join(directory, "llms.json")
+            with patch.multiple(
+                    llms,
+                    _chat_panel=panel,
+                    _settings=settings,
+                    _clear_analysis_section=Mock(),
+                    _clear_preview=Mock(),
+                    _cancel_auto_jobs=Mock(),
+                    _binding_id=None,
+                    _modified_binding_id=None,
+                    _analysis_binding_id=None,
+                    _project_binding_id=None):
+                with patch.object(
+                        llms, "_settings_path", return_value=settings_path):
+                    llms.shutdown(api)
+            self.assertTrue(settings["skip_authorization"])
+            self.assertEqual(settings["write_mode"], "fichero")
+            with open(settings_path, encoding="utf-8") as settings_file:
+                saved = json.load(settings_file)
+
+        self.assertTrue(saved["skip_authorization"])
+        self.assertEqual(saved["write_mode"], "fichero")
+        panel.close.assert_called_once()
+
+    def test_root_destroy_persists_skip_authorization_choice(self):
+        root = object()
+        panel = SimpleNamespace(
+            skip_authorization=SimpleNamespace(get=lambda: True),
+            mode=SimpleNamespace(get=lambda: "selección"))
+        settings = dict(llms._DEFAULTS)
+        api = SimpleNamespace(_app=SimpleNamespace(root=root))
+        save_settings = Mock()
+        with patch.object(llms, "_chat_panel", panel):
+            with patch.object(llms, "_settings", settings):
+                with patch.object(llms, "_api", api):
+                    with patch.object(llms, "_save_settings", save_settings):
+                        llms._on_root_destroy(SimpleNamespace(widget=root))
+
+        self.assertTrue(settings["skip_authorization"])
+        self.assertEqual(settings["write_mode"], "selección")
+        save_settings.assert_called_once()
 
     def test_uninstall_package_tool_uses_turbopy_runtime(self):
         panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
@@ -418,6 +502,96 @@ class AgentToolTests(unittest.TestCase):
             with self.assertRaises(InterruptedError):
                 panel._execute_directory_tool(
                     "search_text", {"query": "anything"}, project, cancel)
+
+    def test_clear_chat_removes_visible_messages_and_context(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.active = False
+        panel.history = [{"role": "user", "content": "previous conversation"}]
+        panel.output = Mock()
+
+        panel.clear_chat()
+
+        self.assertIsNone(panel.history)
+        panel.output.configure.assert_any_call(state="normal")
+        panel.output.delete.assert_called_once_with("1.0", "end")
+        panel.output.configure.assert_any_call(state="disabled")
+
+    def test_clear_chat_does_not_change_active_conversation(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.active = True
+        panel.history = [{"role": "user", "content": "current conversation"}]
+        panel.output = Mock()
+
+        panel.clear_chat()
+
+        self.assertEqual(panel.history[0]["content"], "current conversation")
+        panel.output.delete.assert_not_called()
+
+    def test_chat_requests_and_responses_are_logged_without_credentials(self):
+        payload = {"choices": [{"message": {"content": "respuesta"}}]}
+
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = os.path.join(directory, "chat_turbopy_20261223.log")
+            settings = {
+                **llms._DEFAULTS,
+                "endpoint": "https://example.test/v1/chat?token=url-secret",
+                "api_key": "header-secret",
+            }
+            with patch.object(llms, "_chat_log_path", return_value=log_path):
+                with patch.object(llms.urllib.request, "urlopen",
+                                  return_value=FakeResponse()):
+                    result = llms._request_agent_completion(
+                        [{"role": "user", "content": "hola"}], [], settings)
+
+            with open(log_path, encoding="utf-8") as log_file:
+                records = [json.loads(line) for line in log_file]
+
+        self.assertEqual(result["content"], "respuesta")
+        self.assertEqual([item["direction"] for item in records], ["salida", "entrada"])
+        self.assertEqual(records[0]["payload"]["body"]["messages"][0]["content"], "hola")
+        self.assertEqual(records[0]["payload"]["endpoint"], "https://example.test/v1/chat")
+        self.assertEqual(records[1]["payload"]["status"], 200)
+        log_text = json.dumps(records, ensure_ascii=False)
+        self.assertNotIn("header-secret", log_text)
+        self.assertNotIn("url-secret", log_text)
+
+    def test_chat_transport_failures_are_logged(self):
+        with tempfile.TemporaryDirectory() as directory:
+            log_path = os.path.join(directory, "chat_turbopy_20261223.log")
+            with patch.object(llms, "_chat_log_path", return_value=log_path):
+                with patch.object(llms.urllib.request, "urlopen",
+                                  side_effect=TimeoutError("request timed out")):
+                    with self.assertRaises(TimeoutError):
+                        llms._request_agent_completion(
+                            [{"role": "user", "content": "hola"}], [],
+                            {**llms._DEFAULTS, "timeout": 1})
+
+            with open(log_path, encoding="utf-8") as log_file:
+                records = [json.loads(line) for line in log_file]
+
+        self.assertEqual([item["direction"] for item in records], ["salida", "error"])
+        self.assertIn("request timed out", records[-1]["payload"]["error"])
+
+    def test_chat_log_uses_daily_filename_in_turbopy_settings_directory(self):
+        with tempfile.TemporaryDirectory() as directory:
+            settings_path = os.path.join(directory, "llms.json")
+            with patch.object(llms, "_settings_path", return_value=settings_path):
+                path = llms._chat_log_path()
+
+        self.assertEqual(os.path.dirname(path), directory)
+        self.assertRegex(os.path.basename(path), r"^chat_turbopy_\d{8}\.log$")
 
     def test_completion_parses_function_tool_calls(self):
         payload = {

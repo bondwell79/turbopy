@@ -11,6 +11,8 @@ import tempfile
 import threading
 import urllib.request
 import uuid
+from datetime import datetime
+from urllib.parse import urlsplit, urlunsplit
 
 import tkinter as tk
 from tkinter import messagebox, ttk
@@ -24,6 +26,7 @@ _binding_id = None
 _modified_binding_id = None
 _analysis_binding_id = None
 _project_binding_id = None
+_close_binding_id = None
 _analysis_button = None
 _analysis_request_number = 0
 _preview = None
@@ -32,6 +35,7 @@ _auto_jobs = {}
 _suppressed_edits = set()
 _last_auto_sources = {}
 _chat_panel = None
+_CHAT_LOG_LOCK = threading.Lock()
 _AUTO_DELAY_MS = 700
 _AGENT_MAX_TURNS = 12
 _AGENT_OUTPUT_LIMIT = 20000
@@ -46,11 +50,49 @@ _DEFAULTS = {
     "timeout": 120,
     "max_tool_calls": 64,
     "max_context_tokens": 32768,
+    "skip_authorization": False,
+    "write_mode": "global",
 }
 
 
 def _settings_path():
     return os.path.join(os.path.expanduser("~"), ".turbopy", "llms.json")
+
+
+def _chat_log_path():
+    filename = f"chat_turbopy_{datetime.now():%Y%m%d}.log"
+    return os.path.join(os.path.dirname(_settings_path()), filename)
+
+
+def _log_chat_traffic(direction, payload):
+    record = {
+        "timestamp": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "direction": direction,
+        "payload": payload,
+    }
+    try:
+        path = _chat_log_path()
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        with _CHAT_LOG_LOCK:
+            with open(path, "a", encoding="utf-8") as log_file:
+                log_file.write(json.dumps(record, ensure_ascii=False) + "\n")
+    except OSError:
+        pass
+
+
+def _loggable_endpoint(endpoint):
+    try:
+        parsed = urlsplit(endpoint)
+        host = parsed.hostname
+        if not host:
+            return "<endpoint configurado>"
+        if ":" in host:
+            host = f"[{host}]"
+        if parsed.port:
+            host = f"{host}:{parsed.port}"
+        return urlunsplit((parsed.scheme, host, parsed.path, "", ""))
+    except (TypeError, ValueError):
+        return "<endpoint configurado>"
 
 
 def _load_settings():
@@ -60,7 +102,8 @@ def _load_settings():
             stored = json.load(fh)
         if isinstance(stored, dict):
             for key in settings:
-                if key == "auto_complete" and isinstance(stored.get(key), bool):
+                if key in {"auto_complete", "skip_authorization"} \
+                        and isinstance(stored.get(key), bool):
                     settings[key] = stored[key]
                 elif (key == "timeout" and isinstance(stored.get(key), int)
                       and not isinstance(stored.get(key), bool)):
@@ -72,7 +115,9 @@ def _load_settings():
                       and isinstance(stored.get(key), int)
                       and not isinstance(stored.get(key), bool)):
                     settings[key] = max(1024, min(262144, stored[key]))
-                elif key not in {"auto_complete", "timeout", "max_tool_calls", "max_context_tokens"} and isinstance(stored.get(key), str):
+                elif key not in {"auto_complete", "skip_authorization", "timeout",
+                                 "max_tool_calls", "max_context_tokens"} \
+                        and isinstance(stored.get(key), str):
                     settings[key] = stored[key]
     except (OSError, ValueError, TypeError):
         pass
@@ -85,6 +130,12 @@ def _configured_timeout(settings=None):
     if not isinstance(value, int) or isinstance(value, bool):
         return _DEFAULTS["timeout"]
     return max(1, min(600, value))
+
+
+def _configured_write_mode(settings=None):
+    source = _settings if settings is None else settings
+    value = source.get("write_mode", "global")
+    return value if value in _WRITE_MODES else "global"
 
 
 def _configured_tool_call_limit(settings=None):
@@ -656,7 +707,7 @@ def _request_analysis(source):
 
 
 def _request_agent_completion(messages, tools, settings):
-    body = json.dumps({
+    payload = {
         "model": settings["model"],
         "messages": messages,
         "tools": tools,
@@ -664,7 +715,8 @@ def _request_agent_completion(messages, tools, settings):
         "max_tokens": _agent_response_token_limit(messages, tools, settings),
         "temperature": 0.2,
         "stream": False,
-    }).encode("utf-8")
+    }
+    body = json.dumps(payload).encode("utf-8")
     headers = {
         "Content-Type": "application/json",
         "User-Agent": "TurboPy LLM Agent",
@@ -673,8 +725,35 @@ def _request_agent_completion(messages, tools, settings):
         headers["Authorization"] = f"Bearer {settings['api_key']}"
     request = urllib.request.Request(
         settings["endpoint"], data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(request, timeout=_configured_timeout(settings)) as response:
-        data = json.loads(response.read().decode("utf-8"))
+    _log_chat_traffic("salida", {
+        "endpoint": _loggable_endpoint(settings["endpoint"]),
+        "body": payload,
+    })
+    try:
+        with urllib.request.urlopen(
+                request, timeout=_configured_timeout(settings)) as response:
+            status = getattr(response, "status", None)
+            response_text = response.read().decode("utf-8", errors="replace")
+        try:
+            response_body = json.loads(response_text)
+        except ValueError:
+            response_body = response_text
+        _log_chat_traffic("entrada", {
+            "status": status,
+            "body": response_body,
+        })
+        data = json.loads(response_text)
+    except Exception as exc:
+        error = {"error": f"{type(exc).__name__}: {exc}"}
+        status = getattr(exc, "code", None)
+        if status is not None:
+            try:
+                error["body"] = exc.read().decode("utf-8", errors="replace")
+            except (AttributeError, OSError):
+                pass
+            _log_chat_traffic("entrada", {"status": status, **error})
+        _log_chat_traffic("error", error)
+        raise
     choices = data.get("choices")
     if isinstance(choices, list) and choices:
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
@@ -749,16 +828,25 @@ class AgentChatPanel(ttk.Frame):
 
         controls = ttk.Frame(self)
         controls.pack(fill="x")
-        self.mode = tk.StringVar(self, value="fichero")
+        self.mode = tk.StringVar(self, value=_configured_write_mode())
         ttk.Label(controls, text="Permiso de escritura:").pack(
             side="left", padx=(0, 4))
         self.mode_select = ttk.Combobox(
             controls, textvariable=self.mode, values=_WRITE_MODES,
             state="readonly", width=13)
         self.mode_select.pack(side="left")
+        self.skip_authorization = tk.BooleanVar(
+            self, value=_settings.get("skip_authorization", False))
+        self.authorization_check = ttk.Checkbutton(
+            controls, text="No pedir autorización",
+            variable=self.skip_authorization)
+        self.authorization_check.pack(side="left", padx=(8, 0))
         self.send_button = ttk.Button(controls, text="Enviar",
                                       command=self.send_message)
         self.send_button.pack(side="right")
+        self.clear_button = ttk.Button(controls, text="Limpiar",
+                                       command=self.clear_chat)
+        self.clear_button.pack(side="right", padx=(0, 6))
 
         self._apply_theme()
         api.add_editor_bottom_panel(self, weight=2)
@@ -784,6 +872,8 @@ class AgentChatPanel(ttk.Frame):
         self.mode_select.configure(
             state="readonly" if available and not self.active else "disabled")
         self.send_button.configure(
+            state="normal" if available and not self.active else "disabled")
+        self.clear_button.configure(
             state="normal" if available and not self.active else "disabled")
         if changed:
             status = ("Proyecto abierto; chat habilitado."
@@ -815,6 +905,14 @@ class AgentChatPanel(ttk.Frame):
     def _send_shortcut(self, _event=None):
         self.send_message()
         return "break"
+
+    def clear_chat(self):
+        if self.active:
+            return
+        self.history = None
+        self.output.configure(state="normal")
+        self.output.delete("1.0", "end")
+        self.output.configure(state="disabled")
 
     def _capture_selection(self, project_root):
         editor = self.app.editor.current()
@@ -868,7 +966,7 @@ class AgentChatPanel(ttk.Frame):
 
         mode = self.mode.get()
         if mode not in _WRITE_MODES:
-            mode = "fichero"
+            mode = "global"
         selection = self._capture_selection(project) if mode == "selección" else None
         open_files = frozenset(
             os.path.normcase(os.path.realpath(os.path.abspath(path)))
@@ -913,6 +1011,7 @@ class AgentChatPanel(ttk.Frame):
         self.current_session = session
         self.active = True
         self.send_button.configure(state="disabled")
+        self.clear_button.configure(state="disabled")
         self.mode_select.configure(state="disabled")
         self._append_message("TurboPy", f"Trabajando en modo «{mode}»…", "tool")
         threading.Thread(
@@ -960,6 +1059,10 @@ class AgentChatPanel(ttk.Frame):
                     function = call.get("function", {}) if isinstance(call, dict) else {}
                     name = function.get("name", "desconocida")
                     raw_args = function.get("arguments", "{}")
+                    _log_chat_traffic("solicitud_herramienta", {
+                        "name": name,
+                        "arguments": raw_args,
+                    })
                     self.events.put({
                         "type": "model_tool_call",
                         "name": name,
@@ -982,6 +1085,10 @@ class AgentChatPanel(ttk.Frame):
                     history.append({
                         "role": "tool", "tool_call_id": call_id,
                         "name": name, "content": result,
+                    })
+                    _log_chat_traffic("resultado_herramienta", {
+                        "name": name,
+                        "result": result,
                     })
                     self.events.put({
                         "type": "tool_result", "name": name, "content": result,
@@ -1082,6 +1189,10 @@ class AgentChatPanel(ttk.Frame):
             pending["event"].set()
         self._release_selection(session.get("selection"))
 
+    def _authorize_tool(self, title, message):
+        return (self.skip_authorization.get()
+                or messagebox.askyesno(title, message, parent=self.app.root))
+
     def _handle_tool_request(self, request):
         session = request["session"]
         if session["cancel"].is_set():
@@ -1100,11 +1211,10 @@ class AgentChatPanel(ttk.Frame):
                 return
             package = package.strip()
             action = "instalar" if name == "instalar_libreria" else "desinstalar"
-            if not messagebox.askyesno(
+            if not self._authorize_tool(
                     "Confirmar cambio de librerías",
                     f"El agente solicita {action} «{package}» en las librerías "
-                    "compartidas de TurboPy. ¿Continuar?",
-                    parent=self.app.root):
+                    "compartidas de TurboPy. ¿Continuar?"):
                 self._reply_tool(request, "Operación cancelada por el usuario.")
                 return
             request["package"] = package
@@ -1134,19 +1244,17 @@ class AgentChatPanel(ttk.Frame):
             else:
                 relative = os.path.relpath(path, session["project"])
                 if editor is not None and editor._dirty:
-                    if not messagebox.askyesno(
+                    if not self._authorize_tool(
                             "Guardar cambios",
-                            "El fichero tiene cambios sin guardar. ¿Guardarlos antes de ejecutarlo?",
-                            parent=self.app.root):
+                            "El fichero tiene cambios sin guardar. ¿Guardarlos antes de ejecutarlo?"):
                         self._reply_tool(request, "Ejecución cancelada; hay cambios sin guardar.")
                         return
                     if self.app.editor.save(editor) is None:
                         self._reply_tool(request, "Ejecución cancelada; no se pudo guardar el fichero.")
                         return
-                if not messagebox.askyesno(
+                if not self._authorize_tool(
                         "Confirmar ejecución",
-                        f"El agente solicita ejecutar {relative} con el intérprete del proyecto. ¿Continuar?",
-                        parent=self.app.root):
+                        f"El agente solicita ejecutar {relative} con el intérprete del proyecto. ¿Continuar?"):
                     self._reply_tool(request, "Ejecución cancelada por el usuario.")
                     return
             threading.Thread(
@@ -1962,14 +2070,36 @@ def _on_editor_modified(event):
         _auto_jobs.pop(editor, None)
 
 
+def _persist_chat_preferences(log_errors=False):
+    if _chat_panel is None:
+        return
+    try:
+        _settings["skip_authorization"] = bool(
+            _chat_panel.skip_authorization.get())
+        write_mode = _chat_panel.mode.get()
+        _settings["write_mode"] = (
+            write_mode if write_mode in _WRITE_MODES else "global")
+        _save_settings()
+    except (OSError, tk.TclError) as exc:
+        if log_errors and _api is not None:
+            _api.log(f"No se pudieron guardar los ajustes del chat LLM: {exc}")
+
+
+def _on_root_destroy(event):
+    if _api is not None and event.widget is _api._app.root:
+        _persist_chat_preferences()
+
+
 def init(api):
     global _api, _settings, _binding_id, _modified_binding_id
-    global _analysis_binding_id, _project_binding_id, _chat_panel
+    global _analysis_binding_id, _project_binding_id, _close_binding_id
+    global _chat_panel
     _api = api
     _settings = _load_settings()
     root = api._app.root
     _chat_panel = AgentChatPanel(api)
     _binding_id = root.bind_all("<Control-space>", _complete, add="+")
+    _close_binding_id = root.bind("<Destroy>", _on_root_destroy, add="+")
     _modified_binding_id = root.bind_all(
         "<<Modified>>", _on_editor_modified, add="+")
     _analysis_binding_id = api._app.analysis_panel.tree.bind(
@@ -1984,10 +2114,12 @@ def init(api):
 
 def shutdown(api):
     global _request_number, _binding_id, _modified_binding_id
-    global _analysis_binding_id, _project_binding_id, _chat_panel
+    global _analysis_binding_id, _project_binding_id, _close_binding_id
+    global _chat_panel
     _clear_analysis_section()
     _request_number += 1
     if _chat_panel is not None:
+        _persist_chat_preferences(log_errors=True)
         _chat_panel.close()
         _chat_panel = None
     _clear_preview()
@@ -2008,6 +2140,12 @@ def shutdown(api):
         except tk.TclError:
             pass
         _modified_binding_id = None
+    if _close_binding_id:
+        try:
+            api._app.root.unbind("<Destroy>", _close_binding_id)
+        except tk.TclError:
+            pass
+        _close_binding_id = None
     if _analysis_binding_id:
         try:
             api._app.analysis_panel.tree.unbind(
