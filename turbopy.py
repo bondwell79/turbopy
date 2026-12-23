@@ -505,8 +505,11 @@ class NotebookEditor(ttk.Frame):
                        side="right")
         ttk.Label(tab_navigation, text="Pestañas").pack(
             side="right", padx=4)
-        self.nb = ttk.Notebook(self, style="TurboPy.Hidden.TNotebook")
-        self.nb.pack(fill="both", expand=True)
+        self.content = ttk.PanedWindow(self, orient="vertical")
+        self.content.pack(fill="both", expand=True)
+        self.nb = ttk.Notebook(self.content, style="TurboPy.Hidden.TNotebook")
+        self.content.add(self.nb, weight=5)
+        self._bottom_panel = None
         self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         self.pages: dict[str, PythonText] = {}   # ruta -> widget
         self.diagram_pages: dict[str, tuple[ttk.Frame, str]] = {}
@@ -523,6 +526,21 @@ class NotebookEditor(ttk.Frame):
         self.current_path: str | None = None
         self._last_index: int | None = None      # índice de la última pestaña
         self._welcome = self._build_welcome()
+
+    def add_bottom_panel(self, widget, weight=2):
+        if self._bottom_panel is not None:
+            self.remove_bottom_panel(self._bottom_panel)
+        self.content.add(widget, weight=weight)
+        self._bottom_panel = widget
+
+    def remove_bottom_panel(self, widget):
+        if widget is not self._bottom_panel:
+            return
+        try:
+            self.content.forget(widget)
+        except tk.TclError:
+            pass
+        self._bottom_panel = None
 
     def _add_tab_button(self, tab_id: str):
         if tab_id in self._tab_buttons:

@@ -24,6 +24,8 @@ y opcionalmente::
     api.get_editor()                             -> objeto editor (Text del widget)
     api.open_text()                              -> contenido del fichero activo ("")
     api.insert_text(texto)                       -> inserta en el cursor del editor
+    api.add_editor_bottom_panel(widget, weight)   -> añade un panel redimensionable
+    api.remove_editor_bottom_panel(widget)        -> retira ese panel
     api.get_cursor() / api.replace_selection(t)  -> posición / reemplazo
     api.analyze_current_file()                   -> FileAnalysis del fichero activo
     api.analyze_project()                        -> ProjectAnalysis del proyecto
@@ -76,6 +78,14 @@ class TurboPyAPI:
     def register_command(self, name: str, callback: Callable) -> None:
         if self._app is not None:
             self._app.register_plugin_command(name, callback)
+
+    def add_editor_bottom_panel(self, widget, weight: int = 2) -> None:
+        if self._app is not None:
+            self._app.editor.add_bottom_panel(widget, weight)
+
+    def remove_editor_bottom_panel(self, widget) -> None:
+        if self._app is not None:
+            self._app.editor.remove_bottom_panel(widget)
 
     # --- acceso al editor ---------------------------------------------------
     def get_editor(self):

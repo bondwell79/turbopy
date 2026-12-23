@@ -104,6 +104,7 @@ API disponible en `init(api)`:
 | `register_command(name, cb)` | registra un comando |
 | `get_editor()` / `open_text()` | widget del editor / contenido del fichero |
 | `insert_text(t)` / `replace_selection(t)` | edición en el cursor |
+| `add_editor_bottom_panel(widget, weight)` / `remove_editor_bottom_panel(widget)` | panel inferior redimensionable del editor |
 | `get_cursor()` / `current_file()` | posición y fichero activo |
 | `analyze_current_file()` / `analyze_project()` | resultados del analizador |
 | `get_project_path()` | carpeta del proyecto abierta |
@@ -115,11 +116,15 @@ Plugins de ejemplo incluidos:
   resumen del fichero actual.
 - `plugins/estadisticas.py`: estadísticas del proyecto (ficheros, funciones,
   librerías más usadas, funciones más complejas).
-- `plugins/llms.py`: sugerencias de código a petición con `Ctrl+Espacio`. En
+- `plugins/llms.py`: chat agéntico con lectura y escritura acotadas al proyecto,
+  ejecución Python con confirmación y comprobación con `py_compile`; permite
+  limitar escritura a la selección, ficheros abiertos o todo el proyecto.
+  También ofrece autocompletado con `Ctrl+Espacio` y análisis de código. En
   «Plugins» se configura un endpoint compatible con OpenAI Chat Completions;
   por defecto usa Ollama en `localhost`. El autocompletado automático es
-  opcional y, al activarlo, solicita una sugerencia tras 700 ms sin escribir.
-  Los ajustes, incluida la clave API, se guardan en `~/.turbopy/llms.json`.
+  opcional y solicita una sugerencia tras 700 ms sin escribir. Los ajustes,
+  incluido el timeout de respuesta (1–600 segundos), el prompt de sistema y la
+  clave API, se guardan en `~/.turbopy/llms.json`.
 - `plugins/findwrongs.py`: comprueba la sintaxis mientras se escribe y marca
   en rojo la línea con errores de sintaxis o compilación.
 - `plugins/codigo_muerto.py`: detecta posibles funciones, clases, librerías
