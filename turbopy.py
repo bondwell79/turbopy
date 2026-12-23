@@ -624,7 +624,8 @@ class NotebookEditor(ttk.Frame):
         frame = ttk.Frame(self.nb)
         ttk.Label(frame, text="\n" * 4).pack()
         lbl = ttk.Label(frame, text=f"turbopy {APP_VERSION} — editor Python",
-                        font=("Segoe UI", 18, "bold"), foreground="#333")
+                        font=("Segoe UI", 18, "bold"),
+                        style="WelcomeTitle.TLabel")
         lbl.pack(pady=(40, 6))
         ttk.Label(frame, text=f"Programado por {AUTHOR}",
                   foreground="#666").pack(pady=(0, 0))
@@ -2467,6 +2468,9 @@ class TurboPyApp:
         for name in ("TFrame", "TLabelframe", "TLabelframe.Label", "TLabel"):
             style.configure(name, background=palette["bg"],
                             foreground=palette["fg"])
+        style.configure("WelcomeTitle.TLabel",
+                        foreground=("#bfbfbf" if palette["mode"] == "noche"
+                                    else "#494949"))
         for name in ("TLabelframe", "TButton", "TEntry", "TCombobox",
                      "TSpinbox", "TNotebook", "Treeview.Heading"):
             style.configure(name, bordercolor=palette["border"],

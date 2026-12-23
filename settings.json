@@ -11,24 +11,8 @@
   "window_geometry": "1920x989+-8+-8",
   "window_maximized": true,
   "window_state_saved": true,
-  "project_path": "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy",
-  "open_files": [
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\llms.py",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\findwrongs.py",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\core\\analyzer.py",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\turbopy.py",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\codigo_muerto.py",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\estadisticas.py",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\herramientas.py"
-  ],
-  "active_file": "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\turbopy.py",
-  "cursor_positions": {
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\llms.py": "61.43",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\findwrongs.py": "168.16",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\core\\analyzer.py": "59.1",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\turbopy.py": "3486.20",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\codigo_muerto.py": "373.0",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\estadisticas.py": "38.24",
-    "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python\\turbopy\\plugins\\herramientas.py": "126.0"
-  }
+  "project_path": "",
+  "open_files": [],
+  "active_file": "",
+  "cursor_positions": {}
 }
