@@ -11,8 +11,13 @@
   "window_geometry": "1920x989+-8+-8",
   "window_maximized": true,
   "window_state_saved": true,
-  "project_path": "",
+  "project_path": "C:\\Users\\bondw\\OneDrive\\Escritorio\\test-python",
   "open_files": [],
   "active_file": "",
-  "cursor_positions": {}
+  "cursor_positions": {},
+  "pane_ratios": {
+    "editor_analysis": 74.17,
+    "editor_chat": 70.06,
+    "explorer_detail": 13.93
+  }
 }

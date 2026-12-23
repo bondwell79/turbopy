@@ -505,10 +505,13 @@ class NotebookEditor(ttk.Frame):
                        side="right")
         ttk.Label(tab_navigation, text="Pestañas").pack(
             side="right", padx=4)
-        self.content = ttk.PanedWindow(self, orient="vertical")
+        self.content = tk.PanedWindow(
+            self, orient="vertical", borderwidth=0, relief="flat",
+            sashwidth=5, sashpad=1, sashrelief="flat",
+            background=app._palette()["border"])
         self.content.pack(fill="both", expand=True)
         self.nb = ttk.Notebook(self.content, style="TurboPy.Hidden.TNotebook")
-        self.content.add(self.nb, weight=5)
+        self.content.add(self.nb, minsize=150, stretch="always")
         self._bottom_panel = None
         self.nb.bind("<<NotebookTabChanged>>", self._tab_changed)
         self.pages: dict[str, PythonText] = {}   # ruta -> widget
@@ -530,12 +533,27 @@ class NotebookEditor(ttk.Frame):
     def add_bottom_panel(self, widget, weight=2):
         if self._bottom_panel is not None:
             self.remove_bottom_panel(self._bottom_panel)
-        self.content.add(widget, weight=weight)
+        widget.update_idletasks()
+        self.content.add(
+            widget, minsize=max(220, widget.winfo_reqheight()),
+            stretch="always")
         self._bottom_panel = widget
+        self.app._schedule_pane_split("editor_chat", reset=True)
+
+    def update_bottom_panel_minsize(self, widget):
+        if widget is not self._bottom_panel:
+            return
+        try:
+            widget.update_idletasks()
+            self.content.paneconfigure(
+                widget, minsize=max(220, widget.winfo_reqheight()))
+        except tk.TclError:
+            pass
 
     def remove_bottom_panel(self, widget):
         if widget is not self._bottom_panel:
             return
+        self.app._capture_pane_ratios()
         try:
             self.content.forget(widget)
         except tk.TclError:
@@ -1018,11 +1036,11 @@ class AnalysisPanel(ttk.Frame):
         self.pack_propagate(False)
         self.project_analysis: analyzer.ProjectAnalysis | None = None
 
-        paned = ttk.PanedWindow(self, orient="vertical")
-        paned.pack(fill="both", expand=True)
+        self.paned = ttk.PanedWindow(self, orient="vertical")
+        self.paned.pack(fill="both", expand=True)
 
         # -- árbol del proyecto --
-        tree_frame = ttk.Frame(paned)
+        tree_frame = ttk.Frame(self.paned)
         self.tree = ttk.Treeview(tree_frame, selectmode="browse")
         self.tree.heading("#0", text="Explorador del Proyecto")
         vsb = ttk.Scrollbar(tree_frame, orient="vertical",
@@ -1045,10 +1063,11 @@ class AnalysisPanel(ttk.Frame):
         self._context_menu.add_separator()
         self._context_menu.add_command(
             label="Cerrar submenú", command=self._context_menu.unpost)
-        paned.add(tree_frame, weight=3)
+        self.paned.add(tree_frame, weight=3)
 
         # -- detalle de la función --
-        detail_frame = ttk.LabelFrame(paned, text="Detalle de la función/bloque")
+        detail_frame = ttk.LabelFrame(
+            self.paned, text="Detalle de la función/bloque")
         self.detail = tk.Text(detail_frame, height=12, wrap="word",
                               state="disabled", font=("Segoe UI", 9),
                               padx=12, pady=12, borderwidth=0,
@@ -1058,7 +1077,7 @@ class AnalysisPanel(ttk.Frame):
         self.detail.configure(yscrollcommand=dscroll.set)
         self.detail.pack(side="left", fill="both", expand=True)
         dscroll.pack(side="right", fill="y")
-        paned.add(detail_frame, weight=2)
+        self.paned.add(detail_frame, weight=2)
         self.apply_detail_theme(app._palette())
 
         self._nodes: dict[str, tuple] = {}
@@ -2472,13 +2491,14 @@ class TurboPyApp:
 
         self._configure_styles()
         self._build_layout()
+        self._pane_splits = {}
         self.editor = NotebookEditor(self.main_area, self)
         self.main_area.add(self.editor, weight=5)
         self.main_area.add(self.analysis_panel, weight=2)
-        self._main_split_initialized = False
-        self._main_split_pending = False
-        self.main_area.bind("<Configure>", self._initialize_main_split,
-                            add="+")
+        self._bind_pane_split(self.main_area, "editor_analysis", 100 * 5 / 7)
+        self._bind_pane_split(self.editor.content, "editor_chat", 100 * 5 / 7)
+        self._bind_pane_split(
+            self.analysis_panel.paned, "explorer_detail", 60)
         self._apply_theme()
 
         self.plugin_manager = PluginManager(app=self, plugin_dirs=self._plugin_dirs())
@@ -2546,6 +2566,11 @@ class TurboPyApp:
             "open_files": [],
             "active_file": "",
             "cursor_positions": {},
+            "pane_ratios": {
+                "editor_analysis": round(100 * 5 / 7, 2),
+                "editor_chat": round(100 * 5 / 7, 2),
+                "explorer_detail": 60.0,
+            },
         }
         settings_source = (self.settings_path if os.path.isfile(self.settings_path)
                            else self.legacy_settings_path)
@@ -2592,6 +2617,21 @@ class TurboPyApp:
             settings["window_state_saved"] = False
         if not settings["window_state_saved"]:
             settings["window_maximized"] = True
+        pane_ratios = settings["pane_ratios"]
+        if not isinstance(pane_ratios, dict):
+            pane_ratios = {}
+        defaults = {
+            "editor_analysis": round(100 * 5 / 7, 2),
+            "editor_chat": round(100 * 5 / 7, 2),
+            "explorer_detail": 60.0,
+        }
+        settings["pane_ratios"] = {}
+        for key, default in defaults.items():
+            value = pane_ratios.get(key, default)
+            if (not isinstance(value, (int, float)) or isinstance(value, bool)
+                    or not 0 <= value <= 100):
+                value = default
+            settings["pane_ratios"][key] = round(max(1, min(99, value)), 2)
         for key in ("project_path", "active_file"):
             value = settings[key]
             settings[key] = (os.path.abspath(os.path.expanduser(value))
@@ -2757,6 +2797,8 @@ class TurboPyApp:
                     "background": palette["surface"],
                     "foreground": palette["fg"],
                 }
+                if isinstance(widget, tk.PanedWindow):
+                    options["background"] = palette["border"]
                 if widget.winfo_class() in {"Text", "Entry"}:
                     options["insertbackground"] = palette["fg"]
                     options["selectbackground"] = palette["selection"]
@@ -2806,6 +2848,7 @@ class TurboPyApp:
         ConfigurationDialog(self.root, self)
 
     def _save_settings(self):
+        self._capture_pane_ratios()
         try:
             os.makedirs(os.path.dirname(self.settings_path), exist_ok=True)
             with open(self.settings_path, "w", encoding="utf-8") as fh:
@@ -2816,6 +2859,85 @@ class TurboPyApp:
                 parent=self.root)
             return False
         return True
+
+    def _bind_pane_split(self, widget, key, default_ratio):
+        self._pane_splits[key] = {
+            "widget": widget,
+            "default": default_ratio,
+            "pending": False,
+            "initialized": False,
+        }
+        on_layout_change = lambda _event, key=key: self._schedule_pane_split(
+            key, reset=True)
+        widget.bind("<Configure>", on_layout_change, add="+")
+        widget.bind("<Map>", on_layout_change, add="+")
+        self._schedule_pane_split(key)
+
+    def _schedule_pane_split(self, key, reset=False):
+        state = self._pane_splits.get(key)
+        if state is None:
+            return
+        if reset:
+            state["initialized"] = False
+        if state["pending"] or state["initialized"]:
+            return
+        state["pending"] = True
+        self.root.after_idle(lambda key=key: self._restore_pane_split(key))
+
+    def _restore_pane_split(self, key):
+        state = self._pane_splits[key]
+        state["pending"] = False
+        widget = state["widget"]
+        try:
+            if not widget.winfo_ismapped() or len(widget.panes()) < 2:
+                return
+            dimension = (widget.winfo_width()
+                         if str(widget.cget("orient")) == "horizontal"
+                         else widget.winfo_height())
+            if dimension <= 1:
+                return
+            ratio = self.settings["pane_ratios"].get(key, state["default"])
+            orientation = str(widget.cget("orient"))
+            self._set_pane_sash_position(
+                widget, orientation, round(dimension * ratio / 100))
+        except tk.TclError:
+            return
+        state["initialized"] = True
+
+    @staticmethod
+    def _set_pane_sash_position(widget, orientation, position):
+        if hasattr(widget, "sashpos"):
+            widget.sashpos(0, position)
+        elif orientation == "horizontal":
+            widget.sash_place(0, position, 0)
+        else:
+            widget.sash_place(0, 0, position)
+
+    @staticmethod
+    def _get_pane_sash_position(widget, orientation):
+        if hasattr(widget, "sashpos"):
+            return widget.sashpos(0)
+        coordinates = widget.sash_coord(0)
+        return coordinates[0 if orientation == "horizontal" else 1]
+
+    def _capture_pane_ratios(self):
+        ratios = self.settings.get("pane_ratios", {}).copy()
+        for key, state in self._pane_splits.items():
+            widget = state["widget"]
+            try:
+                if not widget.winfo_ismapped() or len(widget.panes()) < 2:
+                    continue
+                orientation = str(widget.cget("orient"))
+                dimension = (widget.winfo_width()
+                             if orientation == "horizontal"
+                             else widget.winfo_height())
+                if dimension <= 1:
+                    continue
+                position = self._get_pane_sash_position(widget, orientation)
+                ratios[key] = round(max(1, min(99, position * 100 / dimension)), 2)
+            except (IndexError, tk.TclError):
+                continue
+        self.settings["pane_ratios"] = ratios
 
     def _restore_open_files(self):
         for path in self.settings["open_files"]:
@@ -3024,20 +3146,6 @@ class TurboPyApp:
         ttk.Label(status, textvariable=self.position_var,
                   style="Status.TLabel").pack(side="right")
         self._bind_shortcuts()
-
-    def _initialize_main_split(self, event=None):
-        if self._main_split_initialized or self._main_split_pending:
-            return
-        self._main_split_pending = True
-        self.root.after_idle(self._set_initial_main_split)
-
-    def _set_initial_main_split(self):
-        self._main_split_pending = False
-        width = self.main_area.winfo_width()
-        if width <= 1:
-            return
-        self.main_area.sashpos(0, int(width * 5 / 7))
-        self._main_split_initialized = True
 
     def _center_window(self):
         self.root.update_idletasks()

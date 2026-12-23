@@ -792,6 +792,7 @@ class AgentChatPanel(ttk.Frame):
                 font=(self.app.ui_font_family, self.app.ui_font_size),
             )
         self.output.tag_configure("tool", foreground=palette["gutter_fg"])
+        self.app.editor.update_bottom_panel_minsize(self)
 
     def _append_message(self, speaker, content, tag=None):
         self.output.configure(state="normal")
