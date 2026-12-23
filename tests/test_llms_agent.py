@@ -6,7 +6,7 @@ import tempfile
 import threading
 import unittest
 from types import SimpleNamespace
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 from core.python_runtime import PythonRuntime
 from plugins import llms
@@ -280,6 +280,91 @@ class AgentToolTests(unittest.TestCase):
         self.assertIn("base 1", global_tool_map["read_file"]["description"])
         self.assertIn("resta 1", global_tool_map["write_file"]["description"])
         self.assertIn("replace_lines=1", global_tool_map["write_file"]["description"])
+
+    def test_package_tools_are_available_in_every_agent_mode(self):
+        for mode in ("selección", "fichero", "global"):
+            tools = {tool["function"]["name"]: tool["function"]
+                     for tool in llms._agent_tools(mode)}
+            for name in ("instalar_libreria", "desinstalar_libreria"):
+                self.assertIn(name, tools)
+                self.assertEqual(tools[name]["parameters"]["required"], ["paquete"])
+                self.assertIn("confirmación", tools[name]["description"])
+
+    def test_package_tool_requires_confirmation_and_uses_turbopy_runtime(self):
+        class ImmediateThread:
+            def __init__(self, target, args, daemon):
+                self.target = target
+                self.args = args
+                self.daemon = daemon
+
+            def start(self):
+                self.target(*self.args)
+
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.app = SimpleNamespace(root=object(), python_executable="python.exe",
+                                     libraries_dir="librerias")
+        panel._ensure_active_project = lambda _session: None
+        session = {"cancel": threading.Event()}
+        request = {
+            "name": "instalar_libreria", "arguments": {"paquete": " requests "},
+            "session": session, "event": threading.Event(), "result": None,
+        }
+        runtime = SimpleNamespace(
+            ensure_installed=Mock(return_value="3.12"),
+            install_package=Mock(side_effect=lambda package: f"pip instaló {package}"),
+        )
+        with patch.object(llms.messagebox, "askyesno", return_value=True) as confirm:
+            with patch.object(llms.threading, "Thread", ImmediateThread):
+                with patch.object(llms, "PythonRuntime", return_value=runtime) as runtime_factory:
+                    panel._handle_tool_request(request)
+
+        confirm.assert_called_once()
+        runtime_factory.assert_called_once_with("python.exe", "librerias")
+        self.assertTrue(request["event"].is_set())
+        self.assertIn("Paquete instalado: requests", request["result"])
+        self.assertIn("pip instaló requests", request["result"])
+        runtime.ensure_installed.assert_called_once()
+        runtime.install_package.assert_called_once_with("requests")
+
+    def test_package_tool_cancellation_does_not_start_install(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.app = SimpleNamespace(root=object())
+        panel._ensure_active_project = lambda _session: None
+        request = {
+            "name": "desinstalar_libreria", "arguments": {"paquete": "requests"},
+            "session": {"cancel": threading.Event()},
+            "event": threading.Event(), "result": None,
+        }
+        with patch.object(llms.messagebox, "askyesno", return_value=False):
+            with patch.object(llms.threading, "Thread") as thread:
+                panel._handle_tool_request(request)
+
+        thread.assert_not_called()
+        self.assertTrue(request["event"].is_set())
+        self.assertIn("cancelada", request["result"])
+
+    def test_uninstall_package_tool_uses_turbopy_runtime(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.app = SimpleNamespace(python_executable="python.exe",
+                                     libraries_dir="librerias")
+        panel._ensure_active_project = lambda _session: None
+        runtime = SimpleNamespace(
+            ensure_installed=Mock(return_value="3.12"),
+            uninstall_package=Mock(return_value="pip desinstaló requests"),
+        )
+        request = {
+            "name": "desinstalar_libreria", "package": "requests",
+            "session": {"cancel": threading.Event()},
+            "event": threading.Event(), "result": None,
+        }
+        with patch.object(llms, "PythonRuntime", return_value=runtime) as runtime_factory:
+            panel._run_package_tool(request)
+
+        runtime_factory.assert_called_once_with("python.exe", "librerias")
+        runtime.ensure_installed.assert_called_once()
+        runtime.uninstall_package.assert_called_once_with("requests")
+        self.assertIn("Paquete desinstalado: requests", request["result"])
+        self.assertTrue(request["event"].is_set())
 
     def test_project_navigation_and_search_tools(self):
         with tempfile.TemporaryDirectory() as project:

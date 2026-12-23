@@ -131,9 +131,63 @@ Plugins de ejemplo incluidos:
   conserva los prompts de sistema y las definiciones de herramientas.
 - `plugins/findwrongs.py`: comprueba la sintaxis mientras se escribe y marca
   en rojo la línea con errores de sintaxis o compilación.
+- `plugins/github.py`: panel emergente para revisar cambios y ramas del
+  repositorio, preparar archivos, crear commits y sincronizar con `origin`
+  usando Git instalado en el sistema. También inicializa y publica proyectos
+  nuevos con GitHub CLI (`gh`); requiere ejecutar `gh auth login` previamente.
 - `plugins/codigo_muerto.py`: detecta posibles funciones, clases, librerías
   importadas y variables sin referencias; las resalta en el árbol del proyecto
   y permite saltar a la línea del hallazgo.
+
+#### Gestión de repositorios GitHub
+
+El plugin `plugins/github.py` abre un panel desde `Plugins ▸ GitHub · Gestionar
+repositorio…`. Requiere **Git** instalado y disponible en `PATH`. Para crear un
+repositorio nuevo en GitHub también requiere **GitHub CLI** (`gh`) y una cuenta
+con sesión iniciada. El panel sigue el modo claro/oscuro de TurboPy y se adapta
+si se cambia el tema con la ventana abierta. En Windows se puede instalar con:
+
+```powershell
+winget install --id GitHub.cli
+```
+
+Después, abre una terminal y autentícate una vez:
+
+```powershell
+gh auth login
+```
+
+En TurboPy, abre primero la carpeta del proyecto y luego el panel GitHub:
+
+- **Clonar:** elige `Plugins ▸ GitHub · Clonar repositorio…` (también aparece
+  como botón en el panel), pega una URL HTTPS o SSH de GitHub y selecciona la
+  carpeta donde guardar el proyecto. TurboPy crea dentro una carpeta con el
+  nombre del repositorio y la abre al terminar. La carpeta de destino no debe
+  existir. Clonar repositorios públicos solo requiere Git; para repositorios
+  privados configura antes el acceso de Git mediante SSH o el administrador de
+  credenciales del sistema. No hace falta GitHub CLI para clonar.
+- **Proyecto nuevo o sin remoto:** pulsa `Publicar proyecto en GitHub…`, indica
+  el nombre (o `usuario/repositorio`) y elige si será privado o público. Tras
+  confirmar, TurboPy inicializa Git si hace falta, prepara los archivos no
+  ignorados, crea el commit inicial cuando no hay commits y crea el repositorio
+  remoto `origin` para subirlo.
+- **Repositorio Git existente sin remoto `origin`:** puedes publicarlo con el
+  mismo botón si el directorio de trabajo está limpio. Si hay cambios sin
+  commit, prepáralos y crea el commit antes de publicar.
+- **Repositorio con `origin`:** usa `Push` para publicar la rama actual. Usa
+  `Fetch` para consultar cambios remotos y `Pull` para integrar cambios solo
+  cuando Git pueda hacerlo mediante avance rápido; los conflictos no se
+  fusionan automáticamente.
+- **Ramas:** selecciona una rama en el panel para cambiar a ella. El cambio se
+  bloquea mientras haya cambios locales sin guardar.
+
+Antes de confirmar una publicación, revisa que los archivos que Git incluirá
+no contengan claves, tokens, contraseñas ni datos privados. Añade esos archivos
+a `.gitignore` si no deben subirse. TurboPy no almacena credenciales: la sesión
+de GitHub CLI gestiona la creación de repositorios nuevos y Git usa la
+configuración de credenciales o SSH del sistema para las operaciones remotas.
+Si aparece el error de que no se encuentra `gh`, instala GitHub CLI, ejecuta
+`gh auth login` y vuelve a abrir o actualizar el panel.
 
 ## Estructura
 
