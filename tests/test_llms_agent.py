@@ -3,6 +3,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import threading
 import unittest
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -31,17 +32,83 @@ class AgentToolTests(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             settings_path = os.path.join(directory, "llms.json")
             with open(settings_path, "w", encoding="utf-8") as settings_file:
-                json.dump({"timeout": 45}, settings_file)
+                json.dump({"timeout": 45, "max_tool_calls": 90,
+                           "max_context_tokens": 8192}, settings_file)
             with patch.object(llms, "_settings_path", return_value=settings_path):
-                self.assertEqual(llms._load_settings()["timeout"], 45)
+                loaded = llms._load_settings()
+                self.assertEqual(loaded["timeout"], 45)
+                self.assertEqual(loaded["max_tool_calls"], 90)
+                self.assertEqual(loaded["max_context_tokens"], 8192)
 
                 with open(settings_path, "w", encoding="utf-8") as settings_file:
-                    json.dump({"timeout": 900}, settings_file)
-                self.assertEqual(llms._load_settings()["timeout"], 600)
+                    json.dump({"timeout": 900, "max_tool_calls": 900,
+                               "max_context_tokens": 500000}, settings_file)
+                loaded = llms._load_settings()
+                self.assertEqual(loaded["timeout"], 600)
+                self.assertEqual(loaded["max_tool_calls"], 256)
+                self.assertEqual(loaded["max_context_tokens"], 262144)
 
                 with open(settings_path, "w", encoding="utf-8") as settings_file:
-                    json.dump({"timeout": "invalid"}, settings_file)
-                self.assertEqual(llms._load_settings()["timeout"], 120)
+                    json.dump({"timeout": "invalid", "max_tool_calls": "invalid",
+                               "max_context_tokens": "invalid"}, settings_file)
+                loaded = llms._load_settings()
+                self.assertEqual(loaded["timeout"], 120)
+                self.assertEqual(loaded["max_tool_calls"], 64)
+                self.assertEqual(loaded["max_context_tokens"], 32768)
+
+    def test_tool_call_limit_uses_configured_value_and_default(self):
+        self.assertEqual(llms._configured_tool_call_limit({}), 64)
+        self.assertEqual(llms._configured_tool_call_limit({"max_tool_calls": 128}), 128)
+        self.assertEqual(llms._configured_tool_call_limit({"max_tool_calls": 0}), 1)
+
+    def test_context_limit_uses_configured_value_and_default(self):
+        self.assertEqual(llms._configured_context_limit({}), 32768)
+        self.assertEqual(llms._configured_context_limit({"max_context_tokens": 8192}), 8192)
+        self.assertEqual(llms._configured_context_limit({"max_context_tokens": 500}), 1024)
+
+    def test_context_purge_keeps_system_tools_and_recent_user_turn(self):
+        system = {"role": "system", "content": "custom system prompt"}
+        tools = [{"type": "function", "function": {"name": "read_file"}}]
+        history = [
+            system,
+            {"role": "user", "content": "old context " * 1400},
+            {"role": "assistant", "content": "old response"},
+            {"role": "user", "content": "current request"},
+        ]
+        original_tools = json.loads(json.dumps(tools))
+
+        removed = llms._trim_agent_history(history, tools, 2048)
+
+        self.assertEqual(removed, 2)
+        self.assertEqual(history[0], system)
+        self.assertEqual(history[-1]["content"], "current request")
+        self.assertLessEqual(llms._estimate_context_tokens(history, tools), 2048 * 0.8)
+        self.assertEqual(tools, original_tools)
+
+    def test_context_purge_removes_complete_old_tool_cycles(self):
+        tools = [{"type": "function", "function": {"name": "read_file"}}]
+        history = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "inspect project"},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_old", "type": "function",
+                "function": {"name": "read_file", "arguments": "x" * 5000},
+            }]},
+            {"role": "tool", "tool_call_id": "call_old", "content": "old result " * 500},
+            {"role": "assistant", "content": "", "tool_calls": [{
+                "id": "call_new", "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"},
+            }]},
+            {"role": "tool", "tool_call_id": "call_new", "content": "recent result"},
+        ]
+
+        removed = llms._trim_agent_history(history, tools, 2048)
+
+        self.assertEqual(removed, 2)
+        self.assertEqual([message.get("tool_call_id") for message in history
+                          if message["role"] == "tool"], ["call_new"])
+        self.assertEqual(history[0]["role"], "system")
+        self.assertEqual(history[1]["role"], "user")
 
     def test_project_paths_reject_symlinks_outside_root(self):
         with tempfile.TemporaryDirectory() as parent:
@@ -58,18 +125,71 @@ class AgentToolTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 llms._resolve_project_path(project, "linked.py")
 
+    def test_directory_walks_treat_windows_junctions_as_links(self):
+        entry = SimpleNamespace(
+            path="junction", is_symlink=lambda: False,
+            stat=lambda **_kwargs: SimpleNamespace(st_file_attributes=0),
+        )
+        with patch.object(llms.os.path, "isjunction", return_value=True,
+                          create=True):
+            self.assertTrue(llms._is_link_entry(entry))
+
     def test_line_patch_inserts_and_replaces_requested_lines(self):
         source = "first\nsecond\nthird\n"
         self.assertEqual(
-            llms._apply_line_patch(source, 1, "inserted\n"),
+            llms._apply_line_patch(source, 1, "inserted"),
             "first\ninserted\nsecond\nthird\n",
         )
         self.assertEqual(
-            llms._apply_line_patch(source, 1, "replacement\n", 2),
-            "first\nreplacement\n",
+            llms._apply_line_patch(source, 1, "replacement", 1),
+            "first\nreplacement\nthird\n",
+        )
+        self.assertEqual(
+            llms._apply_line_patch(source, 2, "last", 1),
+            "first\nsecond\nlast\n",
+        )
+        self.assertEqual(
+            llms._apply_line_patch("first\nsecond", 2, "third"),
+            "first\nsecond\nthird",
         )
         with self.assertRaises(ValueError):
             llms._apply_line_patch(source, 4, "invalid\n")
+
+    def test_read_and_write_offsets_share_zero_based_line_indices(self):
+        with tempfile.TemporaryDirectory() as project:
+            path = os.path.join(project, "lines.txt")
+            with open(path, "w", encoding="utf-8") as source:
+                source.write("alpha\nbeta\ngamma\n")
+            app = SimpleNamespace(
+                editor=SimpleNamespace(pages={}), refresh_analysis=lambda: None)
+            panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+            panel.app = app
+            panel.api = SimpleNamespace(get_project_path=lambda: project)
+            panel._editor_for_path = lambda _path: None
+            session = {
+                "project": project, "mode": "global", "open_files": set(),
+                "selection": None,
+            }
+
+            chunk = panel._execute_file_tool("read_file", {
+                "path": "lines.txt", "offset": 1, "limit": 1,
+            }, session)
+            self.assertIn("offset solicitado (base 0): 1", chunk)
+            self.assertIn("líneas mostradas (base 1): 2-2", chunk)
+            self.assertIn("siguiente offset (base 0): 2", chunk)
+            self.assertIn("2: beta", chunk)
+
+            panel._execute_file_tool("write_file", {
+                "path": "lines.txt", "offset": 1,
+                "replace_lines": 1, "content": "BETA",
+            }, session)
+            with open(path, encoding="utf-8") as source:
+                self.assertEqual(source.read(), "alpha\nBETA\ngamma\n")
+
+            with self.assertRaisesRegex(ValueError, "supera el final"):
+                panel._execute_file_tool("read_file", {
+                    "path": "lines.txt", "offset": 5,
+                }, session)
 
     def test_write_permissions_follow_selected_mode(self):
         with tempfile.TemporaryDirectory() as project:
@@ -102,15 +222,31 @@ class AgentToolTests(unittest.TestCase):
             }
 
             result = panel._execute_file_tool("write_file", {
-                "path": "new_module.py", "content": "value = 1\n",
+                "path": "new_module.py", "offset": 0, "replace_lines": 0,
+                "content": "value = 1",
             }, session)
 
             with open(os.path.join(project, "new_module.py"), encoding="utf-8") as source:
-                self.assertEqual(source.read(), "value = 1\n")
+                self.assertEqual(source.read(), "value = 1")
             self.assertIn("Fichero guardado", result)
+            existing = os.path.join(project, "existing.py")
+            with open(existing, "w", encoding="utf-8") as source:
+                source.write("first = 1\nsecond = 2\nthird = 3\n")
+            panel._execute_file_tool("write_file", {
+                "path": "existing.py", "offset": 1,
+                "replace_lines": 1, "content": "second = 20",
+            }, session)
+            with open(existing, encoding="utf-8") as source:
+                self.assertEqual(source.read(),
+                                 "first = 1\nsecond = 20\nthird = 3\n")
+            with self.assertRaisesRegex(ValueError, "replace_lines"):
+                panel._execute_file_tool("write_file", {
+                    "path": "existing.py", "offset": 0, "content": "overwrite",
+                }, session)
             with self.assertRaises(ValueError):
                 panel._execute_file_tool("write_file", {
-                    "path": "../outside.py", "content": "pass\n",
+                    "path": "../outside.py", "offset": 0,
+                    "replace_lines": 0, "content": "pass\n",
                 }, session)
 
     def test_write_tool_description_matches_selected_permission(self):
@@ -118,13 +254,84 @@ class AgentToolTests(unittest.TestCase):
         file_tools = llms._agent_tools("fichero")
         global_tools = llms._agent_tools("global")
         descriptions = {
-            tools[1]["function"]["description"]
+            next(tool["function"]["description"] for tool in tools
+                 if tool["function"]["name"] == "write_file")
             for tools in (selection_tools, file_tools, global_tools)
         }
         self.assertEqual(len(descriptions), 3)
         self.assertTrue(any("selección capturada" in item for item in descriptions))
         self.assertTrue(any("No crea ficheros" in item for item in descriptions))
         self.assertTrue(any("crear ficheros" in item for item in descriptions))
+        required = {
+            mode: next(tool["function"]["parameters"]["required"]
+                       for tool in llms._agent_tools(mode)
+                       if tool["function"]["name"] == "write_file")
+            for mode in ("selección", "fichero", "global")
+        }
+        self.assertEqual(required["selección"], ["path", "content"])
+        self.assertIn("offset", required["fichero"])
+        self.assertIn("replace_lines", required["global"])
+        global_tool_map = {
+            tool["function"]["name"]: tool["function"]
+            for tool in global_tools
+        }
+        self.assertIn("base 0", global_tool_map["read_file"]["description"])
+        self.assertIn("base 1", global_tool_map["read_file"]["description"])
+        self.assertIn("resta 1", global_tool_map["write_file"]["description"])
+        self.assertIn("replace_lines=1", global_tool_map["write_file"]["description"])
+
+    def test_project_navigation_and_search_tools(self):
+        with tempfile.TemporaryDirectory() as project:
+            source_dir = os.path.join(project, "src")
+            nested_dir = os.path.join(source_dir, "nested")
+            os.makedirs(nested_dir)
+            with open(os.path.join(project, "root.py"), "w", encoding="utf-8") as source:
+                source.write("root = True\n")
+            with open(os.path.join(source_dir, "main.py"), "w", encoding="utf-8") as source:
+                source.write("API_TOKEN = 'needle-value'\n")
+            with open(os.path.join(nested_dir, "helper.py"), "w", encoding="utf-8") as source:
+                source.write("def helper():\n    return 'needle'\n")
+            with open(os.path.join(project, "data.bin"), "wb") as source:
+                source.write(b"\x00" * 4096 + b"needle in binary-like file\n")
+            panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+
+            listing = panel._execute_directory_tool(
+                "list_directory", {"path": "src"}, project)
+            tree = panel._execute_directory_tool(
+                "directory_tree", {"max_depth": 3}, project)
+            files = panel._execute_directory_tool(
+                "search_files", {"pattern": "**/*.py"}, project)
+            text = panel._execute_directory_tool(
+                "search_text", {"query": "needle"}, project)
+
+            self.assertIn("main.py", listing)
+            self.assertIn("nested", tree)
+            self.assertIn("root.py", files)
+            self.assertIn("src/nested/helper.py", files.replace("\\", "/"))
+            self.assertIn("src/main.py:1", text.replace("\\", "/"))
+            self.assertIn("src/nested/helper.py:2", text.replace("\\", "/"))
+            self.assertIn("data.bin:1", text.replace("\\", "/"))
+            for name in ("list_directory", "directory_tree", "search_files", "search_text"):
+                self.assertIn(name, {tool["function"]["name"]
+                                     for tool in llms._agent_tools("global")})
+
+            with self.assertRaises(ValueError):
+                panel._execute_directory_tool(
+                    "directory_tree", {"path": "../"}, project)
+
+    def test_project_search_honors_cancellation(self):
+        with tempfile.TemporaryDirectory() as project:
+            cancel = threading.Event()
+            cancel.set()
+            file_iterator = llms._iter_project_files(
+                project, project, cancel_event=cancel)
+            with self.assertRaises(InterruptedError):
+                next(file_iterator)
+
+            panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+            with self.assertRaises(InterruptedError):
+                panel._execute_directory_tool(
+                    "search_text", {"query": "anything"}, project, cancel)
 
     def test_completion_parses_function_tool_calls(self):
         payload = {

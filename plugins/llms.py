@@ -1,9 +1,11 @@
 # -*- coding: utf-8 -*-
 """Autocompletado y explicación de código mediante un endpoint LLM compatible."""
 
+import fnmatch
 import json
 import os
 import queue
+import stat
 import subprocess
 import tempfile
 import threading
@@ -32,7 +34,6 @@ _last_auto_sources = {}
 _chat_panel = None
 _AUTO_DELAY_MS = 700
 _AGENT_MAX_TURNS = 12
-_AGENT_MAX_TOOL_CALLS = 8
 _AGENT_OUTPUT_LIMIT = 20000
 _WRITE_MODES = ("selección", "global", "fichero")
 
@@ -43,6 +44,8 @@ _DEFAULTS = {
     "auto_complete": False,
     "system_prompt": "",
     "timeout": 120,
+    "max_tool_calls": 64,
+    "max_context_tokens": 32768,
 }
 
 
@@ -62,7 +65,14 @@ def _load_settings():
                 elif (key == "timeout" and isinstance(stored.get(key), int)
                       and not isinstance(stored.get(key), bool)):
                     settings[key] = max(1, min(600, stored[key]))
-                elif key not in {"auto_complete", "timeout"} and isinstance(stored.get(key), str):
+                elif (key == "max_tool_calls" and isinstance(stored.get(key), int)
+                      and not isinstance(stored.get(key), bool)):
+                    settings[key] = max(1, min(256, stored[key]))
+                elif (key == "max_context_tokens"
+                      and isinstance(stored.get(key), int)
+                      and not isinstance(stored.get(key), bool)):
+                    settings[key] = max(1024, min(262144, stored[key]))
+                elif key not in {"auto_complete", "timeout", "max_tool_calls", "max_context_tokens"} and isinstance(stored.get(key), str):
                     settings[key] = stored[key]
     except (OSError, ValueError, TypeError):
         pass
@@ -70,10 +80,27 @@ def _load_settings():
 
 
 def _configured_timeout(settings=None):
-    value = (settings or _settings).get("timeout", _DEFAULTS["timeout"])
+    source = _settings if settings is None else settings
+    value = source.get("timeout", _DEFAULTS["timeout"])
     if not isinstance(value, int) or isinstance(value, bool):
         return _DEFAULTS["timeout"]
     return max(1, min(600, value))
+
+
+def _configured_tool_call_limit(settings=None):
+    source = _settings if settings is None else settings
+    value = source.get("max_tool_calls", _DEFAULTS["max_tool_calls"])
+    if not isinstance(value, int) or isinstance(value, bool):
+        return _DEFAULTS["max_tool_calls"]
+    return max(1, min(256, value))
+
+
+def _configured_context_limit(settings=None):
+    source = _settings if settings is None else settings
+    value = source.get("max_context_tokens", _DEFAULTS["max_context_tokens"])
+    if not isinstance(value, int) or isinstance(value, bool):
+        return _DEFAULTS["max_context_tokens"]
+    return max(1024, min(262144, value))
 
 
 def _save_settings():
@@ -101,6 +128,90 @@ def _resolve_project_path(project_root, path):
     return resolved
 
 
+def _resolve_project_directory(project_root, path="."):
+    if not isinstance(path, str):
+        raise ValueError("La ruta del directorio debe ser texto.")
+    root = os.path.realpath(os.path.abspath(project_root))
+    candidate = os.path.realpath(os.path.abspath(os.path.join(root, path or ".")))
+    try:
+        common = os.path.commonpath((os.path.normcase(root),
+                                     os.path.normcase(candidate)))
+    except ValueError as exc:
+        raise ValueError("El directorio debe estar dentro de la carpeta del proyecto.") from exc
+    if common != os.path.normcase(root):
+        raise ValueError("El directorio debe estar dentro de la carpeta del proyecto.")
+    if not os.path.isdir(candidate):
+        raise ValueError("La ruta indicada no es un directorio accesible.")
+    return candidate
+
+
+def _raise_if_cancelled(cancel_event):
+    if cancel_event is not None and cancel_event.is_set():
+        raise InterruptedError("Recorrido cancelado.")
+
+
+def _scandir_entries(directory, limit, cancel_event=None):
+    entries = []
+    try:
+        with os.scandir(directory) as iterator:
+            for entry in iterator:
+                _raise_if_cancelled(cancel_event)
+                if len(entries) >= limit:
+                    return sorted(entries, key=lambda item: item.name.casefold()), True
+                entries.append(entry)
+    except OSError:
+        raise
+    return sorted(entries, key=lambda item: item.name.casefold()), False
+
+
+def _is_link_entry(entry):
+    try:
+        is_junction = getattr(os.path, "isjunction", None)
+        attributes = getattr(entry.stat(follow_symlinks=False),
+                             "st_file_attributes", 0)
+        reparse_flag = getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0x400)
+        return (entry.is_symlink()
+                or bool(is_junction and is_junction(entry.path))
+                or bool(attributes & reparse_flag))
+    except OSError:
+        return True
+
+
+def _iter_project_files(root, start_directory, cancel_event=None):
+    root_key = os.path.normcase(os.path.realpath(root))
+    try:
+        start_directory = _resolve_project_directory(root, start_directory)
+    except ValueError:
+        return
+    iterators = []
+    try:
+        iterators.append(os.scandir(start_directory))
+        while iterators:
+            _raise_if_cancelled(cancel_event)
+            try:
+                entry = next(iterators[-1])
+            except StopIteration:
+                iterators.pop().close()
+                continue
+            try:
+                if _is_link_entry(entry):
+                    continue
+                resolved_path = os.path.realpath(entry.path)
+                resolved = os.path.normcase(resolved_path)
+                if os.path.commonpath((root_key, resolved)) != root_key:
+                    continue
+                if entry.is_dir(follow_symlinks=False):
+                    child = _resolve_project_directory(root, resolved_path)
+                    iterators.append(os.scandir(child))
+                elif entry.is_file(follow_symlinks=False):
+                    yield resolved_path
+            except (OSError, ValueError):
+                continue
+    finally:
+        for iterator in iterators:
+            iterator.close()
+
+
 def _apply_line_patch(source, offset, content, replace_lines=0):
     if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
         raise ValueError("offset debe ser un número de línea entero no negativo.")
@@ -114,7 +225,16 @@ def _apply_line_patch(source, offset, content, replace_lines=0):
         raise ValueError("El rango indicado supera el número de líneas del fichero.")
     start = sum(len(line) for line in lines[:offset])
     end = sum(len(line) for line in lines[:offset + replace_lines])
-    return source[:start] + content + source[end:]
+    before, after = source[:start], source[end:]
+    if content:
+        if offset == len(lines) and before and not before.endswith(("\n", "\r")):
+            before += "\n"
+        if after and not content.endswith(("\n", "\r")):
+            content += "\n"
+        elif not after and source.endswith(("\n", "\r")) \
+                and not content.endswith(("\n", "\r")):
+            content += "\n"
+    return before + content + after
 
 
 def _validate_write_permission(mode, path, open_files, selection_path=None):
@@ -137,21 +257,63 @@ def _agent_tools(mode):
         "fichero": "Solo puede modificar ficheros que ya estaban abiertos en el editor al enviar el mensaje. No crea ficheros.",
         "global": "Puede modificar o crear ficheros dentro de la carpeta del proyecto.",
     }[mode]
+    write_required = ["path", "content"]
+    write_description = write_rule
+    if mode != "selección":
+        write_required = ["path", "offset", "replace_lines", "content"]
+        write_description += (
+            " offset es obligatorio y es un índice de línea base 0 (0 = "
+            "primera línea; si partes de un número de línea mostrado por "
+            "read_file, resta 1). replace_lines también es obligatorio: 0 "
+            "inserta en ese límite de línea, N reemplaza N líneas desde offset. "
+            "Para reemplazar la línea K mostrada por read_file usa offset=K-1 "
+            "y replace_lines=1; para insertar antes de ella usa replace_lines=0. "
+            "offset igual al total de líneas añade al final. Los saltos de línea "
+            "separadores se preservan automáticamente."
+        )
     definitions = [
-        ("read_file", "Lee un fichero del proyecto por líneas. offset empieza en 0.", {
+        ("list_directory", "Lista el contenido inmediato de un directorio del proyecto. path es relativo y por defecto es la raíz; no sigue enlaces simbólicos.", {
+            "type": "object", "properties": {
+                "path": {"type": "string"},
+                "limit": {"type": "integer", "minimum": 1, "maximum": 1000},
+            }, "additionalProperties": False,
+        }),
+        ("directory_tree", "Muestra el árbol del proyecto sin seguir enlaces simbólicos; limita profundidad y entradas.", {
+            "type": "object", "properties": {
+                "path": {"type": "string"},
+                "max_depth": {"type": "integer", "minimum": 0, "maximum": 12},
+                "max_entries": {"type": "integer", "minimum": 1, "maximum": 2000},
+            }, "additionalProperties": False,
+        }),
+        ("search_files", "Busca recursivamente en todos los ficheros regulares por nombre literal o patrón glob. No sigue enlaces simbólicos.", {
+            "type": "object", "properties": {
+                "pattern": {"type": "string"},
+                "path": {"type": "string"},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
+            }, "required": ["pattern"], "additionalProperties": False,
+        }),
+        ("search_text", "Busca texto literal línea por línea en todos los ficheros regulares del directorio y sus subdirectorios. No sigue enlaces simbólicos; limita solo las coincidencias mostradas.", {
+            "type": "object", "properties": {
+                "query": {"type": "string"},
+                "path": {"type": "string"},
+                "case_sensitive": {"type": "boolean"},
+                "max_results": {"type": "integer", "minimum": 1, "maximum": 500},
+            }, "required": ["query"], "additionalProperties": False,
+        }),
+        ("read_file", "Lee un bloque de líneas de un fichero del proyecto. offset es un índice de línea base 0 (0 = primera línea); la respuesta muestra números de línea base 1 e indica el siguiente offset para leer el bloque siguiente.", {
             "type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "minimum": 0},
                 "limit": {"type": "integer", "minimum": 1, "maximum": 500},
             }, "required": ["path"], "additionalProperties": False,
         }),
-        ("write_file", f"{write_rule} Para los otros modos, offset es una línea base 0; replace_lines indica cuántas líneas reemplazar (0 inserta). Incluye los saltos de línea necesarios en content.", {
+        ("write_file", write_description, {
             "type": "object", "properties": {
                 "path": {"type": "string"},
                 "offset": {"type": "integer", "minimum": 0},
                 "replace_lines": {"type": "integer", "minimum": 0},
                 "content": {"type": "string"},
-            }, "required": ["path", "content"], "additionalProperties": False,
+            }, "required": write_required, "additionalProperties": False,
         }),
         ("run_py", "Ejecuta un fichero .py del proyecto con el intérprete de TurboPy. Requiere confirmación del usuario.", {
             "type": "object", "properties": {"path": {"type": "string"}},
@@ -200,6 +362,74 @@ def _normalize_tool_calls(calls):
     return normalized
 
 
+def _estimate_context_tokens(history, tools):
+    """Estimate tokens conservatively without depending on a model tokenizer."""
+    payload = json.dumps([history, tools], ensure_ascii=False, separators=(",", ":"))
+    return (len(payload) + 2) // 3 + 4 * (len(history) + 1)
+
+
+def _history_groups(history):
+    system_messages = []
+    groups = []
+    current = []
+    for message in history:
+        if message.get("role") == "system":
+            system_messages.append(message)
+        elif message.get("role") == "user":
+            if current:
+                groups.append(current)
+            current = [message]
+        elif current:
+            current.append(message)
+        else:
+            current.append(message)
+    if current:
+        groups.append(current)
+    return system_messages, groups
+
+
+def _drop_oldest_agent_cycle(group):
+    if len(group) < 2:
+        return 0
+    first = group[1]
+    end = 2
+    if first.get("role") == "assistant" and first.get("tool_calls"):
+        while end < len(group) and group[end].get("role") == "tool":
+            end += 1
+    removed = end - 1
+    del group[1:end]
+    return removed
+
+
+def _trim_agent_history(history, tools, max_context_tokens):
+    threshold = max(1, int(max_context_tokens * 0.8))
+    system_messages, groups = _history_groups(history)
+    removed = 0
+
+    def restore():
+        history[:] = system_messages + [message for group in groups for message in group]
+
+    restore()
+    while _estimate_context_tokens(history, tools) > threshold:
+        if len(groups) > 1:
+            removed += len(groups.pop(0))
+        elif groups:
+            dropped = _drop_oldest_agent_cycle(groups[0])
+            if not dropped:
+                break
+            removed += dropped
+        else:
+            break
+        restore()
+    return removed
+
+
+def _agent_response_token_limit(history, tools, settings):
+    context_limit = _configured_context_limit(settings)
+    prompt_size = _estimate_context_tokens(history, tools)
+    return max(1, min(2400, context_limit - prompt_size))
+
+
 def _py_compile_command(python_executable, source_path):
     return [python_executable, "-I", "-S", "-m", "py_compile", source_path]
 
@@ -213,10 +443,11 @@ def _configure_endpoint():
 
     endpoint = tk.StringVar(dialog, value=_settings["endpoint"])
     model = tk.StringVar(dialog, value=_settings["model"])
-    api_key = tk.StringVar(dialog)
-    clear_key = tk.BooleanVar(dialog, value=False)
+    api_key = tk.StringVar(dialog, value=_settings["api_key"])
     auto_complete = tk.BooleanVar(dialog, value=_settings["auto_complete"])
     timeout = tk.IntVar(dialog, value=_configured_timeout())
+    tool_call_limit = tk.IntVar(dialog, value=_configured_tool_call_limit())
+    max_context_tokens = tk.IntVar(dialog, value=_configured_context_limit())
 
     ttk.Label(dialog, text="Endpoint:").grid(
         row=0, column=0, sticky="w", padx=(12, 8), pady=(12, 6))
@@ -232,28 +463,34 @@ def _configure_endpoint():
         row=2, column=1, sticky="ew", padx=(0, 12), pady=6)
     ttk.Label(
         dialog,
-        text="Si se deja vacía, se conserva la clave guardada.",
+        text="La clave aparece enmascarada; borra el campo para eliminarla.",
     ).grid(row=3, column=1, sticky="w", padx=(0, 12), pady=(0, 4))
     ttk.Label(dialog, text="Timeout de respuesta del LLM (segundos):").grid(
         row=4, column=0, sticky="w", padx=(12, 8), pady=6)
     ttk.Spinbox(dialog, from_=1, to=600, textvariable=timeout, width=8).grid(
         row=4, column=1, sticky="w", padx=(0, 12), pady=6)
+    ttk.Label(dialog, text="Límite de llamadas a herramientas por petición:").grid(
+        row=5, column=0, sticky="w", padx=(12, 8), pady=6)
+    ttk.Spinbox(dialog, from_=1, to=256, textvariable=tool_call_limit,
+                width=8).grid(row=5, column=1, sticky="w", padx=(0, 12), pady=6)
+    ttk.Label(dialog, text="Contexto máximo estimado (tokens):").grid(
+        row=6, column=0, sticky="w", padx=(12, 8), pady=6)
+    ttk.Spinbox(dialog, from_=1024, to=262144, textvariable=max_context_tokens,
+                increment=1024, width=12).grid(
+                    row=6, column=1, sticky="w", padx=(0, 12), pady=6)
     ttk.Label(dialog, text="Prompt de sistema del chat agéntico:").grid(
-        row=5, column=0, sticky="nw", padx=(12, 8), pady=6)
+        row=7, column=0, sticky="nw", padx=(12, 8), pady=6)
     system_prompt = tk.Text(dialog, width=58, height=6, wrap="word")
-    system_prompt.grid(row=5, column=1, sticky="ew", padx=(0, 12), pady=6)
+    system_prompt.grid(row=7, column=1, sticky="ew", padx=(0, 12), pady=6)
     system_prompt.insert("1.0", _settings["system_prompt"])
     ttk.Checkbutton(
-        dialog, text="Eliminar la clave guardada", variable=clear_key,
-    ).grid(row=6, column=1, sticky="w", padx=(0, 12), pady=(0, 8))
-    ttk.Checkbutton(
         dialog,
-        text="Solicitar sugerencias automáticamente tras 700 ms sin escribir",
+        text="Autocompletado de código fuente",
         variable=auto_complete,
-    ).grid(row=7, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 8))
+    ).grid(row=8, column=0, columnspan=2, sticky="w", padx=12, pady=(0, 8))
 
     buttons = ttk.Frame(dialog)
-    buttons.grid(row=8, column=0, columnspan=2, sticky="e", padx=12, pady=(0, 12))
+    buttons.grid(row=9, column=0, columnspan=2, sticky="e", padx=12, pady=(0, 12))
 
     def save():
         endpoint_value = endpoint.get().strip()
@@ -262,11 +499,25 @@ def _configure_endpoint():
             timeout_value = timeout.get()
         except tk.TclError:
             timeout_value = 0
+        try:
+            tool_call_limit_value = tool_call_limit.get()
+        except tk.TclError:
+            tool_call_limit_value = 0
+        try:
+            max_context_value = max_context_tokens.get()
+        except tk.TclError:
+            max_context_value = 0
         if not endpoint_value or not model_value:
             _api.status("El endpoint y el modelo no pueden estar vacíos")
             return
         if not 1 <= timeout_value <= 600:
             _api.status("El timeout debe estar entre 1 y 600 segundos")
+            return
+        if not 1 <= tool_call_limit_value <= 256:
+            _api.status("El límite de herramientas debe estar entre 1 y 256")
+            return
+        if not 1024 <= max_context_value <= 262144:
+            _api.status("El contexto máximo debe estar entre 1024 y 262144 tokens")
             return
         previous = dict(_settings)
         _settings["endpoint"] = endpoint_value
@@ -274,10 +525,9 @@ def _configure_endpoint():
         _settings["auto_complete"] = auto_complete.get()
         _settings["system_prompt"] = system_prompt.get("1.0", "end-1c").strip()
         _settings["timeout"] = timeout_value
-        if clear_key.get():
-            _settings["api_key"] = ""
-        elif api_key.get():
-            _settings["api_key"] = api_key.get()
+        _settings["max_tool_calls"] = tool_call_limit_value
+        _settings["max_context_tokens"] = max_context_value
+        _settings["api_key"] = api_key.get()
         try:
             _save_settings()
         except OSError as exc:
@@ -286,7 +536,7 @@ def _configure_endpoint():
             return
         if not _settings["auto_complete"]:
             _cancel_auto_jobs()
-        _api.status("Endpoint, modelo, timeout y clave API configurados")
+        _api.status("Endpoint, modelo y límites LLM configurados")
         dialog.destroy()
 
     ttk.Button(buttons, text="Cancelar", command=dialog.destroy).pack(
@@ -403,7 +653,7 @@ def _request_agent_completion(messages, tools, settings):
         "messages": messages,
         "tools": tools,
         "tool_choice": "auto",
-        "max_tokens": 2400,
+        "max_tokens": _agent_response_token_limit(messages, tools, settings),
         "temperature": 0.2,
         "stream": False,
     }).encode("utf-8")
@@ -464,10 +714,15 @@ class AgentChatPanel(ttk.Frame):
         self.request_number = 0
         self.current_session = None
         self.poll_id = None
+        self.project_available = None
         self._theme_binding_id = self.app.root.bind(
             "<<TurboPyThemeChanged>>", self._apply_theme, add="+")
+        self._project_state_binding_id = self.app.root.bind(
+            "<<TurboPyProjectAnalysisRebuilt>>", self._update_project_state,
+            add="+")
 
-        ttk.Label(self, text="Chat agéntico").pack(anchor="w", pady=(0, 4))
+        self.header = ttk.Label(self, text="Chat agéntico")
+        self.header.pack(anchor="w", pady=(0, 4))
         output_frame = ttk.Frame(self)
         output_frame.pack(fill="both", expand=True)
         self.output = tk.Text(output_frame, height=8, wrap="word", state="disabled")
@@ -499,7 +754,33 @@ class AgentChatPanel(ttk.Frame):
 
         self._apply_theme()
         api.add_editor_bottom_panel(self, weight=2)
+        self._update_project_state()
         self._schedule_poll()
+
+    def _update_project_state(self, _event=None):
+        project = self.api.get_project_path()
+        available = bool(project and os.path.isdir(project))
+        project_key = (os.path.normcase(os.path.realpath(os.path.abspath(project)))
+                       if available else None)
+        session = self.current_session
+        if (session is not None
+                and (not available or project_key != os.path.normcase(session["project"]))):
+            self._cancel_session(session, "El proyecto cambió; solicitud cancelada.")
+        changed = self.project_available is not None and available != self.project_available
+        self.project_available = available
+        if available:
+            self.header.configure(text="Chat agéntico")
+        else:
+            self.header.configure(text="Chat agéntico · abre un proyecto")
+        self.input.configure(state="normal" if available else "disabled")
+        self.mode_select.configure(
+            state="readonly" if available and not self.active else "disabled")
+        self.send_button.configure(
+            state="normal" if available and not self.active else "disabled")
+        if changed:
+            status = ("Proyecto abierto; chat habilitado."
+                      if available else "Proyecto cerrado; chat deshabilitado.")
+            self._append_message("TurboPy", status, "tool")
 
     def _apply_theme(self, _event=None):
         palette = self.app._palette()
@@ -633,9 +914,20 @@ class AgentChatPanel(ttk.Frame):
 
     def _agent_worker(self, session, history, tools, settings):
         tool_call_count = 0
+        tool_call_limit = _configured_tool_call_limit(settings)
+        context_limit = _configured_context_limit(settings)
         try:
             for _turn in range(_AGENT_MAX_TURNS):
                 if session["cancel"].is_set():
+                    break
+                purged = _trim_agent_history(history, tools, context_limit)
+                if purged:
+                    self.events.put({"type": "context_purged", "count": purged})
+                if _estimate_context_tokens(history, tools) >= context_limit:
+                    self.events.put({
+                        "type": "error",
+                        "content": "El mensaje actual y los prompts del agente superan el contexto máximo configurado.",
+                    })
                     break
                 response = _request_agent_completion(history, tools, settings)
                 content = response.get("content") or ""
@@ -664,7 +956,7 @@ class AgentChatPanel(ttk.Frame):
                         "name": name,
                         "arguments": raw_args,
                     })
-                    if tool_call_count >= _AGENT_MAX_TOOL_CALLS:
+                    if tool_call_count >= tool_call_limit:
                         result = "Límite de llamadas a herramientas alcanzado; no se ejecutó esta solicitud."
                         limit_reached = True
                     else:
@@ -704,7 +996,9 @@ class AgentChatPanel(ttk.Frame):
             self.events.put({"type": "done", "number": session["number"]})
 
     def _dispatch_tool(self, name, arguments, session):
-        if name not in {"read_file", "write_file", "run_py", "test_py"}:
+        if name not in {
+                "read_file", "write_file", "run_py", "test_py",
+                "list_directory", "directory_tree", "search_files", "search_text"}:
             return f"Error: herramienta no disponible: {name}"
         request = {
             "type": "tool_request", "name": name, "arguments": arguments,
@@ -733,16 +1027,21 @@ class AgentChatPanel(ttk.Frame):
                 break
             kind = event.get("type")
             if kind == "model_message":
-                self._append_message("Modelo", event["content"])
+                self._append_message("Agente", event["content"])
             elif kind == "model_tool_call":
                 self._append_message(
-                    "Modelo · herramienta",
+                    "Agente · herramienta",
                     f"{event['name']}({event['arguments']})", "tool")
             elif kind == "tool_result":
                 self._append_message(
                     f"Herramienta · {event['name']}", event["content"], "tool")
             elif kind == "error":
                 self._append_message("Error", event["content"])
+            elif kind == "context_purged":
+                self._append_message(
+                    "Contexto",
+                    f"Se retiraron {event['count']} mensajes antiguos del contexto enviado al agente.",
+                    "tool")
             elif kind == "tool_request":
                 self._handle_tool_request(event)
             elif kind == "done" and self.current_session \
@@ -756,8 +1055,22 @@ class AgentChatPanel(ttk.Frame):
         self._release_selection(session["selection"])
         self.current_session = None
         self.active = False
-        self.send_button.configure(state="normal")
-        self.mode_select.configure(state="readonly")
+        self._update_project_state()
+
+    def _cancel_session(self, session, reason):
+        with session["process_lock"]:
+            session["cancel"].set()
+            process = session.get("process")
+            if process is not None and process.poll() is None:
+                try:
+                    process.terminate()
+                except OSError:
+                    pass
+        pending = session.get("pending")
+        if pending is not None:
+            pending["result"] = reason
+            pending["event"].set()
+        self._release_selection(session.get("selection"))
 
     def _handle_tool_request(self, request):
         session = request["session"]
@@ -770,6 +1083,11 @@ class AgentChatPanel(ttk.Frame):
             self._reply_tool(request, f"Error: {exc}")
             return
         name = request["name"]
+        if name in {"list_directory", "directory_tree", "search_files", "search_text"}:
+            threading.Thread(
+                target=self._run_directory_tool, args=(request,), daemon=True,
+            ).start()
+            return
         if name in {"run_py", "test_py"}:
             try:
                 path = _resolve_project_path(
@@ -826,6 +1144,195 @@ class AgentChatPanel(ttk.Frame):
                 return editor
         return None
 
+    def _run_directory_tool(self, request):
+        try:
+            session = request["session"]
+            self._ensure_active_project(session)
+            result = self._execute_directory_tool(
+                request["name"], request["arguments"], session["project"],
+                session["cancel"])
+        except Exception as exc:
+            result = f"Error: {exc}"
+        self._reply_tool(request, result)
+
+    def _execute_directory_tool(self, name, arguments, project_root,
+                                cancel_event=None):
+        _raise_if_cancelled(cancel_event)
+        relative_directory = arguments.get("path", ".")
+        directory = _resolve_project_directory(project_root, relative_directory)
+        relative = os.path.relpath(directory, project_root)
+        display_path = "." if relative == "." else relative
+
+        if name == "list_directory":
+            limit = arguments.get("limit", 200)
+            if not isinstance(limit, int) or isinstance(limit, bool) or not 1 <= limit <= 1000:
+                raise ValueError("limit debe estar entre 1 y 1000.")
+            try:
+                entries, truncated = _scandir_entries(
+                    directory, limit, cancel_event)
+            except InterruptedError:
+                raise
+            except OSError as exc:
+                raise ValueError(f"No se puede listar el directorio: {exc}") from exc
+            lines = []
+            for entry in entries:
+                _raise_if_cancelled(cancel_event)
+                try:
+                    if _is_link_entry(entry):
+                        kind, suffix = "enlace simbólico", " @"
+                    elif entry.is_dir(follow_symlinks=False):
+                        kind, suffix = "directorio", os.sep
+                    elif entry.is_file(follow_symlinks=False):
+                        kind, suffix = "fichero", ""
+                    else:
+                        kind, suffix = "especial", ""
+                    lines.append(f"{entry.name}{suffix} [{kind}]")
+                except OSError:
+                    continue
+            return (f"Contenido de {display_path} ({len(entries)} entradas):\n"
+                    + "\n".join(lines)
+                    + ("\n[lista truncada]" if truncated else ""))
+
+        if name == "directory_tree":
+            max_depth = arguments.get("max_depth", 4)
+            max_entries = arguments.get("max_entries", 300)
+            if (not isinstance(max_depth, int) or isinstance(max_depth, bool)
+                    or not 0 <= max_depth <= 12):
+                raise ValueError("max_depth debe estar entre 0 y 12.")
+            if (not isinstance(max_entries, int) or isinstance(max_entries, bool)
+                    or not 1 <= max_entries <= 2000):
+                raise ValueError("max_entries debe estar entre 1 y 2000.")
+            lines = [display_path + os.sep]
+            count = 0
+            truncated = False
+
+            def walk(current, depth, prefix):
+                nonlocal count, truncated
+                _raise_if_cancelled(cancel_event)
+                if depth >= max_depth:
+                    return
+                try:
+                    entries, entries_truncated = _scandir_entries(
+                        current, max_entries - count, cancel_event)
+                except InterruptedError:
+                    raise
+                except OSError:
+                    return
+                for index, entry in enumerate(entries):
+                    _raise_if_cancelled(cancel_event)
+                    if count >= max_entries:
+                        truncated = True
+                        return
+                    last = index == len(entries) - 1
+                    connector = "└── " if last else "├── "
+                    count += 1
+                    try:
+                        if _is_link_entry(entry):
+                            lines.append(f"{prefix}{connector}{entry.name} [enlace simbólico]")
+                        elif entry.is_dir(follow_symlinks=False):
+                            try:
+                                child_directory = _resolve_project_directory(
+                                    project_root, entry.path)
+                            except ValueError:
+                                lines.append(
+                                    f"{prefix}{connector}{entry.name} [directorio externo omitido]")
+                            else:
+                                lines.append(f"{prefix}{connector}{entry.name}{os.sep}")
+                                child_prefix = prefix + ("    " if last else "│   ")
+                                walk(child_directory, depth + 1, child_prefix)
+                        elif entry.is_file(follow_symlinks=False):
+                            lines.append(f"{prefix}{connector}{entry.name}")
+                    except OSError:
+                        continue
+                    if truncated:
+                        return
+                if entries_truncated:
+                    truncated = True
+
+            walk(directory, 0, "")
+            if truncated:
+                lines.append("[árbol truncado por max_entries]")
+            return "\n".join(lines)
+
+        if name == "search_files":
+            pattern = arguments.get("pattern")
+            max_results = arguments.get("max_results", 100)
+            if not isinstance(pattern, str) or not pattern.strip():
+                raise ValueError("pattern no puede estar vacío.")
+            if (not isinstance(max_results, int) or isinstance(max_results, bool)
+                    or not 1 <= max_results <= 500):
+                raise ValueError("max_results debe estar entre 1 y 500.")
+            needle = pattern.strip().replace("\\", "/").casefold()
+            patterns = [needle]
+            if needle.startswith("**/"):
+                patterns.append(needle[3:])
+            matches = []
+            total = 0
+            for path in _iter_project_files(
+                    project_root, directory, cancel_event):
+                _raise_if_cancelled(cancel_event)
+                rel_path = os.path.relpath(path, project_root).replace(os.sep, "/")
+                name_key = os.path.basename(path).casefold()
+                path_key = rel_path.casefold()
+                if (needle in name_key or needle in path_key
+                        or any(fnmatch.fnmatchcase(name_key, candidate)
+                               or fnmatch.fnmatchcase(path_key, candidate)
+                               for candidate in patterns)):
+                    total += 1
+                    if len(matches) < max_results:
+                        matches.append(rel_path)
+            lines = [f"Coincidencias para {pattern!r}: {total}"] + matches
+            if total > max_results:
+                lines.append(f"[resultados limitados a {max_results}]")
+            return "\n".join(lines)
+
+        if name != "search_text":
+            raise ValueError(f"Herramienta de directorio no reconocida: {name}")
+        query = arguments.get("query")
+        case_sensitive = arguments.get("case_sensitive", False)
+        max_results = arguments.get("max_results", 100)
+        if not isinstance(query, str) or not query:
+            raise ValueError("query no puede estar vacío.")
+        if len(query) > 1000:
+            raise ValueError("query no puede superar 1000 caracteres.")
+        if not isinstance(case_sensitive, bool):
+            raise ValueError("case_sensitive debe ser booleano.")
+        if (not isinstance(max_results, int) or isinstance(max_results, bool)
+                or not 1 <= max_results <= 500):
+            raise ValueError("max_results debe estar entre 1 y 500.")
+        search_query = query if case_sensitive else query.casefold()
+        matches = []
+        total = 0
+        for path in _iter_project_files(
+                project_root, directory, cancel_event):
+            _raise_if_cancelled(cancel_event)
+            try:
+                safe_path = _resolve_project_path(project_root, path)
+                with open(safe_path, "r", encoding="utf-8-sig",
+                          errors="replace") as source_file:
+                    for line_number, line in enumerate(source_file, 1):
+                        _raise_if_cancelled(cancel_event)
+                        line_text = line.rstrip("\r\n")
+                        haystack = line_text if case_sensitive else line_text.casefold()
+                        if search_query not in haystack:
+                            continue
+                        total += 1
+                        if len(matches) < max_results:
+                            snippet = line_text.strip()
+                            if len(snippet) > 300:
+                                start = max(0, haystack.find(search_query) - 80)
+                                snippet = snippet[start:start + 300]
+                            rel_path = os.path.relpath(path, project_root)
+                            matches.append(f"{rel_path}:{line_number}: {snippet}")
+            except InterruptedError:
+                raise
+            except (OSError, UnicodeError):
+                continue
+        lines = [f"Coincidencias de {query!r}: {total}"] + matches
+        if total > max_results:
+            lines.append(f"[resultados limitados a {max_results}]")
+        return "\n".join(lines)
+
     def _ensure_active_project(self, session):
         active = self.api.get_project_path()
         if (not active or os.path.normcase(os.path.realpath(os.path.abspath(active)))
@@ -853,14 +1360,25 @@ class AgentChatPanel(ttk.Frame):
                 with open(path, "r", encoding="utf-8", errors="replace") as source_file:
                     content = source_file.read()
             lines = content.splitlines()
+            if offset > len(lines):
+                raise ValueError(
+                    f"offset {offset} supera el final del fichero; tiene {len(lines)} líneas "
+                    "y los offsets empiezan en 0.")
             excerpt = lines[offset:offset + limit]
             numbered = "\n".join(
                 f"{offset + index + 1}: {line}"
                 for index, line in enumerate(excerpt)
             )
-            end = min(offset + limit, len(lines))
+            if excerpt:
+                range_description = (
+                    f"líneas mostradas (base 1): {offset + 1}-"
+                    f"{offset + len(excerpt)}")
+            else:
+                range_description = "sin líneas (fin del fichero)"
             return (f"Fichero: {os.path.relpath(path, session['project'])}; "
-                    f"líneas {offset + 1}-{end} de {len(lines)}\n{numbered}")
+                    f"offset solicitado (base 0): {offset}; {range_description}; "
+                    f"siguiente offset (base 0): {offset + len(excerpt)}; "
+                    f"total de líneas: {len(lines)}\n{numbered}")
 
         if name != "write_file":
             raise ValueError(f"Herramienta de fichero no reconocida: {name}")
@@ -871,6 +1389,11 @@ class AgentChatPanel(ttk.Frame):
             raise ValueError("content supera el límite de 1 MB.")
         mode = session["mode"]
         selection = session.get("selection")
+        if mode != "selección":
+            missing = {"offset", "replace_lines"}.difference(arguments)
+            if missing:
+                names = ", ".join(sorted(missing))
+                raise ValueError(f"write_file requiere indicar explícitamente: {names}.")
         _validate_write_permission(
             mode, path, session["open_files"],
             selection.get("path") if selection else None)
@@ -900,8 +1423,8 @@ class AgentChatPanel(ttk.Frame):
             if mode != "global":
                 raise PermissionError("Solo el modo global puede crear ficheros.")
             source = ""
-        offset = arguments.get("offset", 0)
-        replace_lines = arguments.get("replace_lines", 0)
+        offset = arguments["offset"]
+        replace_lines = arguments["replace_lines"]
         updated = _apply_line_patch(source, offset, content, replace_lines)
         if editor is not None:
             editor.delete("1.0", "end-1c")
@@ -1000,19 +1523,7 @@ class AgentChatPanel(ttk.Frame):
         self.closed = True
         session = self.current_session
         if session is not None:
-            with session["process_lock"]:
-                session["cancel"].set()
-                process = session.get("process")
-                if process is not None and process.poll() is None:
-                    try:
-                        process.terminate()
-                    except OSError:
-                        pass
-            pending = session.get("pending")
-            if pending is not None:
-                pending["result"] = "Chat cerrado; solicitud cancelada."
-                pending["event"].set()
-            self._release_selection(session.get("selection"))
+            self._cancel_session(session, "Chat cerrado; solicitud cancelada.")
         if self.poll_id is not None:
             try:
                 self.after_cancel(self.poll_id)
@@ -1026,6 +1537,14 @@ class AgentChatPanel(ttk.Frame):
             except tk.TclError:
                 pass
             self._theme_binding_id = None
+        if self._project_state_binding_id:
+            try:
+                self.app.root.unbind(
+                    "<<TurboPyProjectAnalysisRebuilt>>",
+                    self._project_state_binding_id)
+            except tk.TclError:
+                pass
+            self._project_state_binding_id = None
         self.api.remove_editor_bottom_panel(self)
         try:
             super().destroy()

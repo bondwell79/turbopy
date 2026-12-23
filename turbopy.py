@@ -31,7 +31,7 @@ import re
 import sys
 import threading
 import tkinter as tk
-from tkinter import filedialog, messagebox, ttk
+from tkinter import filedialog, messagebox, simpledialog, ttk
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
@@ -2965,6 +2965,8 @@ class TurboPyApp:
         menubar.add_cascade(label="Editar", menu=edit_menu)
 
         proj_menu = tk.Menu(menubar, tearoff=0)
+        proj_menu.add_command(label="Crear nuevo proyecto…",
+                              command=self.create_project_dialog)
         proj_menu.add_command(label="Abrir carpeta…",
                               command=self.open_folder_dialog)
         proj_menu.add_command(label="Cerrar Proyecto",
@@ -2983,7 +2985,7 @@ class TurboPyApp:
         proj_menu.add_separator()
         proj_menu.add_command(label="Exportar informe de análisis…",
                               command=self.export_report)
-        menubar.add_cascade(label="Proyecto", menu=proj_menu)
+        menubar.add_cascade(label="Proyectos", menu=proj_menu)
 
         config_menu = tk.Menu(menubar, tearoff=0)
         config_menu.add_command(label="Preferencias…",
@@ -3131,6 +3133,39 @@ class TurboPyApp:
         path = filedialog.askdirectory(parent=self.root)
         if path:
             self.open_project(path)
+
+    def create_project_dialog(self):
+        parent = filedialog.askdirectory(
+            title="Seleccionar ubicación del nuevo proyecto",
+            parent=self.root)
+        if not parent:
+            return
+
+        name = simpledialog.askstring(
+            "Crear nuevo proyecto", "Nombre del proyecto:", parent=self.root)
+        if name is None:
+            return
+        name = name.strip()
+        if not name or name in (".", "..") or os.path.basename(name) != name:
+            messagebox.showerror(
+                APP_NAME, "Introduce un nombre de carpeta válido.",
+                parent=self.root)
+            return
+
+        path = os.path.join(parent, name)
+        if os.path.exists(path):
+            messagebox.showerror(
+                APP_NAME, "Ya existe un fichero o carpeta con ese nombre.",
+                parent=self.root)
+            return
+        try:
+            os.makedirs(path)
+        except OSError as exc:
+            messagebox.showerror(
+                APP_NAME, f"No se pudo crear el proyecto: {exc}",
+                parent=self.root)
+            return
+        self.open_project(path)
 
     def open_project(self, path: str):
         path = os.path.abspath(path)

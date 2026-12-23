@@ -116,15 +116,19 @@ Plugins de ejemplo incluidos:
   resumen del fichero actual.
 - `plugins/estadisticas.py`: estadísticas del proyecto (ficheros, funciones,
   librerías más usadas, funciones más complejas).
-- `plugins/llms.py`: chat agéntico con lectura y escritura acotadas al proyecto,
-  ejecución Python con confirmación y comprobación con `py_compile`; permite
-  limitar escritura a la selección, ficheros abiertos o todo el proyecto.
+- `plugins/llms.py`: chat agéntico con lectura, escritura, listado y búsqueda
+  de ficheros acotados al proyecto, ejecución Python con confirmación y
+  comprobación con `py_compile`; permite limitar escritura a la selección,
+  ficheros abiertos o todo el proyecto.
   También ofrece autocompletado con `Ctrl+Espacio` y análisis de código. En
   «Plugins» se configura un endpoint compatible con OpenAI Chat Completions;
   por defecto usa Ollama en `localhost`. El autocompletado automático es
   opcional y solicita una sugerencia tras 700 ms sin escribir. Los ajustes,
-  incluido el timeout de respuesta (1–600 segundos), el prompt de sistema y la
-  clave API, se guardan en `~/.turbopy/llms.json`.
+  incluido el timeout de respuesta (1–600 segundos), el límite de llamadas a
+  herramientas (1–256), el contexto máximo estimado (1024–262144 tokens), el
+  prompt de sistema y la clave API, se guardan en `~/.turbopy/llms.json`. Al
+  superar el 80 % del contexto, el agente purga primero los turnos antiguos y
+  conserva los prompts de sistema y las definiciones de herramientas.
 - `plugins/findwrongs.py`: comprueba la sintaxis mientras se escribe y marca
   en rojo la línea con errores de sintaxis o compilación.
 - `plugins/codigo_muerto.py`: detecta posibles funciones, clases, librerías
