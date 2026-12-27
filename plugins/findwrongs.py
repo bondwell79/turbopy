@@ -10,6 +10,7 @@ import tkinter as tk
 
 _api = None
 _binding_id = None
+_document_binding_id = None
 _theme_binding_id = None
 _project_binding_id = None
 _jobs = {}
@@ -253,10 +254,29 @@ def _modified(event):
         _jobs.pop(editor, None)
 
 
+def _document_changed(event):
+    editor = event.widget
+    if getattr(editor, "app", None) is not _api._app:
+        return
+    try:
+        pending = _jobs.pop(editor, None)
+        if pending is not None:
+            editor.after_cancel(pending)
+        _jobs[editor] = editor.after_idle(lambda target=editor: _check(target))
+    except tk.TclError:
+        _jobs.pop(editor, None)
+
+
 def _check(editor):
     _jobs.pop(editor, None)
     try:
         if not editor.winfo_exists():
+            return
+        if not editor.is_python_file():
+            editor.tag_remove(_LINE_TAG, "1.0", "end")
+            editor.tag_remove(_ERROR_TAG, "1.0", "end")
+            _last_errors.pop(editor, None)
+            _set_tree_errors(editor, set())
             return
         source = editor.get("1.0", "end-1c")
         editor.tag_remove(_LINE_TAG, "1.0", "end")
@@ -307,10 +327,13 @@ def _check(editor):
 
 
 def init(api):
-    global _api, _binding_id, _theme_binding_id, _project_binding_id
+    global _api, _binding_id, _document_binding_id
+    global _theme_binding_id, _project_binding_id
     _api = api
     root = api._app.root
     _binding_id = root.bind_all("<<Modified>>", _modified, add="+")
+    _document_binding_id = root.bind_all(
+        "<<TurboPyEditorDocumentChanged>>", _document_changed, add="+")
     _theme_binding_id = root.bind_all(
         "<<ThemeChanged>>", _theme_changed, add="+")
     _project_binding_id = root.bind(
@@ -323,7 +346,8 @@ def init(api):
 
 
 def shutdown(api):
-    global _binding_id, _theme_binding_id, _project_binding_id
+    global _binding_id, _document_binding_id
+    global _theme_binding_id, _project_binding_id
     root = api._app.root
     if _binding_id:
         try:
@@ -331,6 +355,13 @@ def shutdown(api):
         except tk.TclError:
             pass
         _binding_id = None
+    if _document_binding_id:
+        try:
+            root._unbind(("bind", "all", "<<TurboPyEditorDocumentChanged>>"),
+                         _document_binding_id)
+        except tk.TclError:
+            pass
+        _document_binding_id = None
     if _theme_binding_id:
         try:
             root._unbind(("bind", "all", "<<ThemeChanged>>"),

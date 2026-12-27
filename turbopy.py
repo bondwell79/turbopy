@@ -28,6 +28,7 @@ import json
 import os
 import queue
 import re
+import shutil
 import sys
 import threading
 import tkinter as tk
@@ -41,7 +42,7 @@ from core.python_runtime import PythonRuntime
 from core.step_debugger import ProjectSimulator
 
 APP_NAME = "turbopy"
-APP_VERSION = "1.0.5"
+APP_VERSION = "1.0.7"
 AUTHOR = "Rubén Pastor"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROGRAM_DIR = (os.path.dirname(os.path.abspath(sys.executable))
@@ -247,6 +248,11 @@ class PythonText(tk.Text):
             color = (palette["syntax"].get(name, light_color)
                      if palette["mode"] == "noche" else light_color)
             self.tag_configure(name, foreground=color)
+
+    def is_python_file(self) -> bool:
+        path = self.app.editor._path_of(self)
+        return bool(path and os.path.splitext(path)[1].lower()
+                    in {".py", ".pyw", ".pyi"})
 
     def _undo(self, event=None):
         try:
@@ -458,7 +464,8 @@ class PythonText(tk.Text):
             self.tag_remove("defname", "1.0", "end")
             self.tag_remove("classname", "1.0", "end")
             self.tag_remove("number", "1.0", "end")
-            self._highlight_source(content)
+            if self.is_python_file():
+                self._highlight_source(content)
         finally:
             self._updating = False
             self._schedule_line_numbers()
@@ -739,6 +746,7 @@ class NotebookEditor(ttk.Frame):
         self._sync_selection()
         self.current_path = path
         text.highlight()
+        text.event_generate("<<TurboPyEditorDocumentChanged>>", when="tail")
         # evitar desplazamiento horizontal inicial fantasma
         text.xview_moveto(0.0)
         self._set_modified_marker()
@@ -952,6 +960,8 @@ class NotebookEditor(ttk.Frame):
         text.edit_modified(False)
         text._saved_content = content
         self._replace_path(text, path)
+        text.highlight()
+        text.event_generate("<<TurboPyEditorDocumentChanged>>", when="tail")
         self.app.log_status(f"Guardado: {os.path.basename(path)}")
         self.app.refresh_analysis()
         return text
@@ -1041,15 +1051,48 @@ class AnalysisPanel(ttk.Frame):
 
         # -- árbol del proyecto --
         tree_frame = ttk.Frame(self.paned)
-        self.tree = ttk.Treeview(tree_frame, selectmode="browse")
+        self.explorer_tabs = ttk.Notebook(tree_frame)
+        self.explorer_tabs.pack(fill="both", expand=True)
+
+        objects_frame = ttk.Frame(self.explorer_tabs)
+        self.explorer_tabs.add(objects_frame, text="Objetos")
+        self.tree = ttk.Treeview(objects_frame, selectmode="browse")
         self.tree.heading("#0", text="Explorador del Proyecto")
-        vsb = ttk.Scrollbar(tree_frame, orient="vertical",
+        vsb = ttk.Scrollbar(objects_frame, orient="vertical",
                             command=self.tree.yview)
         self.tree.configure(yscrollcommand=vsb.set)
         self.tree.pack(side="left", fill="both", expand=True)
         vsb.pack(side="right", fill="y")
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Button-3>", self._on_context_menu)
+
+        files_frame = ttk.Frame(self.explorer_tabs)
+        self.explorer_tabs.add(files_frame, text="Archivos")
+        self.files_tree = ttk.Treeview(files_frame, selectmode="browse")
+        self.files_tree.heading("#0", text="Archivos del Proyecto")
+        files_vsb = ttk.Scrollbar(files_frame, orient="vertical",
+                                  command=self.files_tree.yview)
+        self.files_tree.configure(yscrollcommand=files_vsb.set)
+        self.files_tree.pack(side="left", fill="both", expand=True)
+        files_vsb.pack(side="right", fill="y")
+        self.files_tree.bind("<<TreeviewOpen>>", self._on_file_directory_open)
+        self.files_tree.bind("<<TreeviewSelect>>", self._on_file_select)
+        self.files_tree.bind("<Button-3>", self._on_files_context_menu)
+        self._file_nodes: dict[str, tuple[str, str]] = {}
+        self._loaded_file_directories: set[str] = set()
+        self._file_clipboard_path: str | None = None
+        self._file_context_item: str | None = None
+        self._files_context_menu = tk.Menu(self, tearoff=0)
+        self._files_context_menu.add_command(
+            label="Copiar", command=self._copy_context_file)
+        self._files_context_menu.add_command(
+            label="Pegar", command=self._paste_context_file)
+        self._files_context_menu.add_command(
+            label="Eliminar", command=self._delete_context_file)
+        self._files_context_menu.add_separator()
+        self._files_context_menu.add_command(
+            label="Cerrar submenú", command=self._files_context_menu.unpost)
+
         self._context_item: str | None = None
         self._context_menu = tk.Menu(self, tearoff=0)
         self._context_menu.add_command(
@@ -1085,6 +1128,7 @@ class AnalysisPanel(ttk.Frame):
     # -- construcción del árbol ---------------------------------------------
     def rebuild(self):
         root = self.app.project_path
+        self._rebuild_files_tree(root)
         if not root or not os.path.isdir(root):
             self.tree.delete(*self.tree.get_children())
             self._show_placeholder("Abre una carpeta de proyecto para analizarla.")
@@ -1135,6 +1179,202 @@ class AnalysisPanel(ttk.Frame):
             f"{len(pa.files)} ficheros · {pa.total_functions} funciones · "
             f"{pa.total_classes} clases · selecciona un elemento para ver el detalle.")
         self.event_generate("<<TurboPyProjectAnalysisRebuilt>>", when="tail")
+
+    def _rebuild_files_tree(self, root):
+        self.files_tree.delete(*self.files_tree.get_children())
+        self._file_nodes.clear()
+        self._loaded_file_directories.clear()
+        if not root or not os.path.isdir(root):
+            self.files_tree.insert("", "end", text="Abre una carpeta de proyecto.")
+            return
+
+        root = os.path.abspath(root)
+        root_name = os.path.basename(os.path.normpath(root)) or root
+        item = self.files_tree.insert(
+            "", "end", text=root_name, values=("directory", root))
+        self._file_nodes[item] = ("directory", root)
+        self.files_tree.item(item, open=True)
+        self._populate_file_directory(item)
+
+    def _populate_file_directory(self, item):
+        if item not in self._file_nodes or item in self._loaded_file_directories:
+            return
+        kind, path = self._file_nodes[item]
+        if kind != "directory":
+            return
+
+        self._loaded_file_directories.add(item)
+        self.files_tree.delete(*self.files_tree.get_children(item))
+        try:
+            with os.scandir(path) as directory:
+                entries = sorted(directory,
+                                 key=lambda entry: entry.name.casefold())
+        except OSError:
+            return
+
+        directories = []
+        files = []
+        for entry in entries:
+            try:
+                if entry.is_dir(follow_symlinks=False):
+                    if entry.name not in analyzer.IGNORED_DIRS:
+                        directories.append(entry)
+                elif entry.is_file(follow_symlinks=False):
+                    files.append(entry)
+            except OSError:
+                continue
+
+        for entry in directories:
+            child_path = entry.path
+            child = self.files_tree.insert(
+                item, "end", text=entry.name, values=("directory", child_path))
+            self._file_nodes[child] = ("directory", child_path)
+            self.files_tree.insert(child, "end", text="")
+        for entry in files:
+            child = self.files_tree.insert(
+                item, "end", text=entry.name, values=("file", entry.path))
+            self._file_nodes[child] = ("file", entry.path)
+
+    def _on_file_directory_open(self, event=None):
+        item = self.files_tree.focus()
+        self._populate_file_directory(item)
+
+    def _on_file_select(self, event=None):
+        item = self.files_tree.focus()
+        node = self._file_nodes.get(item)
+        if node and node[0] == "file":
+            self.app.open_file(node[1])
+
+    def _on_files_context_menu(self, event):
+        item = self.files_tree.identify_row(event.y)
+        if not item:
+            item = next((node for node, (kind, path) in self._file_nodes.items()
+                         if kind == "directory"
+                         and os.path.normcase(path)
+                         == os.path.normcase(self.app.project_path or "")), None)
+        if not item or item not in self._file_nodes:
+            return "break"
+
+        self._file_context_item = item
+        self.files_tree.focus(item)
+        kind, path = self._file_nodes[item]
+        is_root = (kind == "directory" and self.app.project_path
+                   and os.path.normcase(os.path.abspath(path))
+                   == os.path.normcase(os.path.abspath(self.app.project_path)))
+        self._files_context_menu.entryconfigure(
+            0, state="disabled" if is_root else "normal")
+        destination = path if kind == "directory" else os.path.dirname(path)
+        can_paste = bool(self._file_clipboard_path
+                         and os.path.exists(self._file_clipboard_path))
+        if can_paste and os.path.isdir(self._file_clipboard_path):
+            can_paste = not self._path_is_within(
+                destination, self._file_clipboard_path)
+        self._files_context_menu.entryconfigure(
+            1, state="normal" if can_paste else "disabled")
+        self._files_context_menu.entryconfigure(
+            2, state="disabled" if is_root else "normal")
+        try:
+            self._files_context_menu.tk_popup(event.x_root, event.y_root)
+        finally:
+            self._files_context_menu.grab_release()
+        return "break"
+
+    def _copy_context_file(self):
+        if self._file_context_item not in self._file_nodes:
+            return
+        kind, path = self._file_nodes[self._file_context_item]
+        if kind == "directory" and self.app.project_path and (
+                os.path.normcase(os.path.abspath(path))
+                == os.path.normcase(os.path.abspath(self.app.project_path))):
+            return
+        self._file_clipboard_path = path
+
+    def _paste_context_file(self):
+        if (self._file_context_item not in self._file_nodes
+                or not self._file_clipboard_path
+                or not os.path.exists(self._file_clipboard_path)):
+            return
+        kind, selected_path = self._file_nodes[self._file_context_item]
+        destination = (selected_path if kind == "directory"
+                       else os.path.dirname(selected_path))
+        source = self._file_clipboard_path
+        if os.path.isdir(source) and self._path_is_within(destination, source):
+            return
+
+        name = os.path.basename(source)
+        stem, extension = os.path.splitext(name)
+        copy_name = f"{stem} - copia{extension}"
+        target = os.path.join(destination, copy_name)
+        suffix = 2
+        while os.path.exists(target):
+            target = os.path.join(
+                destination, f"{stem} - copia {suffix}{extension}")
+            suffix += 1
+        try:
+            if os.path.isdir(source):
+                shutil.copytree(source, target)
+            else:
+                shutil.copy2(source, target)
+        except OSError as exc:
+            messagebox.showerror(
+                APP_NAME, f"No se pudo pegar el elemento:\n{exc}",
+                parent=self.app.root)
+            return
+        self.app.refresh_analysis()
+
+    def _delete_context_file(self):
+        if self._file_context_item not in self._file_nodes:
+            return
+        kind, path = self._file_nodes[self._file_context_item]
+        if kind == "directory" and self.app.project_path and (
+                os.path.normcase(os.path.abspath(path))
+                == os.path.normcase(os.path.abspath(self.app.project_path))):
+            return
+
+        name = os.path.basename(path)
+        is_directory = os.path.isdir(path)
+        answer = messagebox.askyesno(
+            "Eliminar",
+            f"¿Eliminar permanentemente "
+            f"{'la carpeta' if is_directory else 'el archivo'} «{name}»?",
+            parent=self.app.root)
+        if not answer:
+            return
+
+        open_pages = []
+        for opened_path, text in list(self.app.editor.pages.items()):
+            if opened_path.startswith("<sin título"):
+                continue
+            if self._path_is_within(opened_path, path):
+                if text._dirty:
+                    messagebox.showerror(
+                        "Eliminar", f"Guarda o cierra primero los cambios de "
+                        f"«{os.path.basename(opened_path)}».",
+                        parent=self.app.root)
+                    return
+                open_pages.append(text)
+        try:
+            for text in open_pages:
+                self.app.editor.close_tab(str(text.master))
+            if is_directory:
+                shutil.rmtree(path)
+            else:
+                os.remove(path)
+        except OSError as exc:
+            messagebox.showerror(
+                APP_NAME, f"No se pudo eliminar el elemento:\n{exc}",
+                parent=self.app.root)
+            return
+        self.app.refresh_analysis()
+
+    @staticmethod
+    def _path_is_within(path, parent):
+        try:
+            path = os.path.normcase(os.path.abspath(path))
+            parent = os.path.normcase(os.path.abspath(parent))
+            return os.path.commonpath((path, parent)) == parent
+        except ValueError:
+            return False
 
     def _add_function_node(self, parent, relpath, fn: analyzer.FunctionInfo):
         icon = "ƒ" if fn.kind == "función" else "Ⓜ"
