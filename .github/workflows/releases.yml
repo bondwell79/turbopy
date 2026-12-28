@@ -14,11 +14,11 @@ jobs:
 
     steps:
       - name: Descargar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configurar la última versión estable de Python
         id: setup_py
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
           architecture: 'x64'
@@ -77,7 +77,7 @@ jobs:
           Compress-Archive -Path "dist\build-ci\turbopy\*" -DestinationPath "dist\turbopy-windows.zip" -Force
 
       - name: Subir paquete de Windows
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: turbopy-windows
           path: dist/turbopy-windows.zip
@@ -88,10 +88,10 @@ jobs:
 
     steps:
       - name: Descargar código
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Configurar la última versión estable de Python
-        uses: actions/setup-python@v5
+        uses: actions/setup-python@v7
         with:
           python-version: '3.12'
 
@@ -113,7 +113,7 @@ jobs:
         run: tar -czf dist/turbopy-linux.tar.gz -C dist/build-ci turbopy
 
       - name: Subir paquete de Linux
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: turbopy-linux
           path: dist/turbopy-linux.tar.gz
@@ -124,20 +124,25 @@ jobs:
     needs: [build-windows, build-linux]
 
     steps:
+      - name: Descargar código para las notas de release
+        uses: actions/checkout@v7
+
       - name: Descargar paquete de Windows
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: turbopy-windows
           path: dist
 
       - name: Descargar paquete de Linux
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           name: turbopy-linux
           path: dist
 
-      - name: Descargar código para las notas de release
-        uses: actions/checkout@v4
+      - name: Verificar artefactos descargados
+        run: |
+          test -f dist/turbopy-windows.zip
+          test -f dist/turbopy-linux.tar.gz
 
       - name: Generar etiqueta de versión automática
         id: version
@@ -146,7 +151,7 @@ jobs:
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Crear Release en GitHub
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "Release ${{ steps.version.outputs.tag }}"
