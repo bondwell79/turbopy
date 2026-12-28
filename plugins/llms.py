@@ -1075,19 +1075,22 @@ class AgentChatPanel(ttk.Frame):
                     break
                 response = _request_agent_completion(history, tools, settings)
                 content = response.get("content") or ""
+                final_content = _content_as_text(content).strip()
                 calls = _normalize_tool_calls(response.get("tool_calls") or [])
                 assistant_message = {"role": "assistant", "content": content}
                 if calls:
                     assistant_message["tool_calls"] = calls
                 history.append(assistant_message)
-                self.events.put({
-                    "type": "model_message",
-                    "content": _content_as_text(content) or (
-                        "He solicitado herramientas para continuar." if calls
-                        else "(respuesta vacía)"),
-                })
+                if final_content or calls:
+                    self.events.put({
+                        "type": "model_message",
+                        "content": final_content or (
+                            "He solicitado herramientas para continuar."),
+                    })
                 if not calls:
-                    break
+                    if final_content:
+                        break
+                    continue
                 limit_reached = False
                 for call in calls:
                     if session["cancel"].is_set():

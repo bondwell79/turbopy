@@ -1,5 +1,6 @@
 import json
 import os
+import queue
 import subprocess
 import sys
 import tempfile
@@ -13,6 +14,34 @@ from plugins import llms
 
 
 class AgentToolTests(unittest.TestCase):
+    def test_empty_agent_messages_do_not_finish_before_final_text(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.events = queue.Queue()
+        session = {"cancel": threading.Event(), "number": 1}
+        history = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "completa la tarea"},
+        ]
+        settings = {**llms._DEFAULTS, "max_context_tokens": 8192}
+        responses = [
+            {"content": ""},
+            {"content": "   "},
+            {"content": "Tarea completada."},
+        ]
+
+        with patch.object(llms, "_request_agent_completion",
+                          side_effect=responses) as request:
+            panel._agent_worker(session, history, [], settings)
+
+        events = []
+        while not panel.events.empty():
+            events.append(panel.events.get_nowait())
+        messages = [event["content"] for event in events
+                    if event["type"] == "model_message"]
+        self.assertEqual(request.call_count, 3)
+        self.assertEqual(messages, ["Tarea completada."])
+        self.assertEqual(events[-1], {"type": "done", "number": 1})
+
     def test_project_paths_are_confined_to_root(self):
         with tempfile.TemporaryDirectory() as parent:
             project = os.path.join(parent, "project")
