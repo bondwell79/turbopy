@@ -3523,6 +3523,7 @@ class TurboPyApp:
             return
         self.project_path = path
         self.refresh_analysis()
+        self.root.event_generate("<<TurboPyProjectChanged>>", when="tail")
         self.log_status(f"Proyecto abierto: {path}")
         self._set_window_title()
 
@@ -3554,6 +3555,7 @@ class TurboPyApp:
 
         self.project_path = None
         self.refresh_analysis()
+        self.root.event_generate("<<TurboPyProjectChanged>>", when="tail")
         self._save_session_state()
         self._set_window_title()
         self.log_status("Proyecto cerrado")

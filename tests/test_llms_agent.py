@@ -82,6 +82,54 @@ class AgentToolTests(unittest.TestCase):
         self.assertIn(
             {"type": "model_message", "content": "Tarea completada."}, events)
 
+    def test_ten_identical_tool_requests_inject_loop_warning(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.events = queue.Queue()
+        panel._dispatch_tool = Mock(return_value="OK")
+        session = {"cancel": threading.Event(), "number": 1}
+        history = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "inspecciona este proyecto"},
+        ]
+        request_histories = []
+
+        def fake_completion(messages, _tools, _settings, _cancel_event=None):
+            request_histories.append(json.loads(json.dumps(messages)))
+            if len(request_histories) == 11:
+                return {"content": "Tarea completada."}
+            return {
+                "content": "",
+                "tool_calls": [{
+                    "id": f"call_{len(request_histories)}",
+                    "type": "function",
+                    "function": {
+                        "name": "read_file",
+                        "arguments": '{"path":"same.py"}',
+                    },
+                }],
+            }
+
+        settings = {
+            **llms._DEFAULTS,
+            "max_tool_calls": 12,
+            "max_context_tokens": 8192,
+        }
+        with patch.object(llms, "_log_chat_traffic"):
+            with patch.object(llms, "_request_agent_completion",
+                              side_effect=fake_completion):
+                panel._agent_worker(session, history, [], settings)
+
+        warning = "Has entrado en un bucle de razonamiento, intenta cambiar tus acciones para evitarlo"
+        self.assertIn(
+            {"role": "user", "content": warning}, request_histories[10])
+        warning_events = []
+        while not panel.events.empty():
+            event = panel.events.get_nowait()
+            if event["type"] == "loop_warning":
+                warning_events.append(event["content"])
+        self.assertEqual(warning_events, [warning])
+        self.assertEqual(panel._dispatch_tool.call_count, 10)
+
     def test_project_paths_are_confined_to_root(self):
         with tempfile.TemporaryDirectory() as parent:
             project = os.path.join(parent, "project")
@@ -603,6 +651,116 @@ class AgentToolTests(unittest.TestCase):
 
         self.assertEqual(panel.history[0]["content"], "current conversation")
         panel.output.delete.assert_not_called()
+
+    def test_cancel_button_cancels_active_session_and_reports_request(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        session = {"cancel": threading.Event()}
+        panel.current_session = session
+        panel._cancel_session = Mock()
+        panel.cancel_button = Mock()
+        panel._append_message = Mock()
+
+        panel._cancel_current_request()
+
+        self.assertTrue(session["discard_events"])
+        panel._cancel_session.assert_called_once_with(
+            session, "Solicitud cancelada por el usuario.")
+        panel.cancel_button.configure.assert_called_once_with(state="disabled")
+        panel._append_message.assert_called_once_with(
+            "TurboPy", "Cancelación solicitada por el usuario.", "tool")
+
+    def test_cancelled_llm_response_does_not_execute_its_tool_calls(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.events = queue.Queue()
+        panel._dispatch_tool = Mock()
+        cancel = threading.Event()
+        session = {"cancel": cancel, "number": 1, "discard_events": True}
+        history = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "haz el trabajo"},
+        ]
+
+        def cancel_before_response_returns(*_args):
+            cancel.set()
+            return {"tool_calls": [{
+                "id": "call_1",
+                "function": {"name": "write_file", "arguments": "{}"},
+            }]}
+
+        with patch.object(llms, "_request_agent_completion",
+                          side_effect=cancel_before_response_returns):
+            panel._agent_worker(session, history, [], llms._DEFAULTS)
+
+        panel._dispatch_tool.assert_not_called()
+        events = []
+        while not panel.events.empty():
+            events.append(panel.events.get_nowait())
+        self.assertEqual(events, [{"type": "done", "number": 1}])
+
+    def test_cancellable_completion_returns_without_waiting_for_network_reply(self):
+        request_started = threading.Event()
+        finish_request = threading.Event()
+        cancel = threading.Event()
+        result = []
+
+        def blocked_request(*_args):
+            request_started.set()
+            finish_request.wait(5)
+            return {"content": "respuesta tardía"}
+
+        def run_request():
+            try:
+                llms._request_agent_completion_cancellable(
+                    [], [], llms._DEFAULTS, cancel)
+            except Exception as exc:
+                result.append(exc)
+
+        with patch.object(llms, "_request_agent_completion",
+                          side_effect=blocked_request):
+            worker = threading.Thread(target=run_request, daemon=True)
+            worker.start()
+            self.assertTrue(request_started.wait(1))
+            cancel.set()
+            worker.join(1)
+            finish_request.set()
+
+        self.assertFalse(worker.is_alive())
+        self.assertIsInstance(result[0], InterruptedError)
+
+    def test_project_change_cancels_active_session_and_clears_chat_context(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        session = {"number": 1}
+        panel.current_session = session
+        panel.history = [{"role": "user", "content": "proyecto anterior"}]
+        panel.output = Mock()
+        panel._cancel_session = Mock()
+        panel._update_project_state = Mock()
+
+        panel._on_project_changed()
+
+        self.assertTrue(session["discard_events"])
+        panel._cancel_session.assert_called_once_with(
+            session, "El proyecto cambió; solicitud cancelada.")
+        self.assertIsNone(panel.history)
+        panel.output.delete.assert_called_once_with("1.0", "end")
+        panel._update_project_state.assert_called_once_with()
+
+    def test_project_change_ignores_late_chat_events_but_finishes_session(self):
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        session = {"number": 1, "discard_events": True}
+        panel.current_session = session
+        panel.events = queue.Queue()
+        panel.events.put({"type": "model_message", "content": "respuesta vieja"})
+        panel.events.put({"type": "done", "number": 1})
+        panel.closed = False
+        panel._append_message = Mock()
+        panel._finish_request = Mock()
+        panel._schedule_poll = Mock()
+
+        panel._poll_events()
+
+        panel._append_message.assert_not_called()
+        panel._finish_request.assert_called_once_with(session)
 
     def test_chat_requests_and_responses_are_logged_without_credentials(self):
         payload = {"choices": [{"message": {"content": "respuesta"}}]}

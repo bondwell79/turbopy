@@ -40,6 +40,10 @@ _CHAT_LOG_LOCK = threading.Lock()
 _AUTO_DELAY_MS = 700
 _AGENT_RETRY_LIMIT = 5
 _AGENT_RETRY_DELAY = 2
+_AGENT_LOOP_WINDOW = 10
+_AGENT_LOOP_MESSAGE = (
+    "Has entrado en un bucle de razonamiento, intenta cambiar tus acciones "
+    "para evitarlo")
 _AGENT_OUTPUT_LIMIT = 20000
 _WRITE_MODES = ("selección", "global", "fichero")
 
@@ -423,6 +427,30 @@ def _normalize_tool_calls(calls):
     return normalized
 
 
+def _agent_tool_request_signature(calls):
+    actions = []
+    for call in calls:
+        function = call.get("function", {})
+        arguments = function.get("arguments", "{}")
+        try:
+            arguments = json.loads(arguments) if isinstance(arguments, str) else arguments
+        except ValueError:
+            arguments = arguments.strip()
+        actions.append({
+            "name": function.get("name"),
+            "arguments": arguments,
+        })
+    return json.dumps(actions, ensure_ascii=False, sort_keys=True,
+                      separators=(",", ":"))
+
+
+def _agent_request_repeats(recent_requests, signature):
+    recent_requests.append(signature)
+    del recent_requests[:-_AGENT_LOOP_WINDOW]
+    return (len(recent_requests) == _AGENT_LOOP_WINDOW
+            and all(item == signature for item in recent_requests))
+
+
 def _estimate_context_tokens(history, tools):
     """Estimate tokens conservatively without depending on a model tokenizer."""
     payload = json.dumps([history, tools], ensure_ascii=False, separators=(",", ":"))
@@ -708,7 +736,7 @@ def _request_analysis(source):
     return result[:12000]
 
 
-def _request_agent_completion(messages, tools, settings):
+def _request_agent_completion(messages, tools, settings, cancel_event=None):
     payload = {
         "model": settings["model"],
         "messages": messages,
@@ -726,6 +754,8 @@ def _request_agent_completion(messages, tools, settings):
     if settings["api_key"]:
         headers["Authorization"] = f"Bearer {settings['api_key']}"
     for attempt in range(_AGENT_RETRY_LIMIT + 1):
+        if cancel_event is not None and cancel_event.is_set():
+            raise InterruptedError("Solicitud cancelada.")
         request = urllib.request.Request(
             settings["endpoint"], data=body, headers=headers, method="POST")
         _log_chat_traffic("salida", {
@@ -747,7 +777,8 @@ def _request_agent_completion(messages, tools, settings):
             })
             data = json.loads(response_text)
             if (isinstance(data, dict)
-                    and _retry_agent_request(attempt, data.get("error"))):
+                    and _retry_agent_request(
+                        attempt, data.get("error"), cancel_event)):
                 continue
             break
         except Exception as exc:
@@ -766,7 +797,8 @@ def _request_agent_completion(messages, tools, settings):
                     pass
                 _log_chat_traffic("entrada", {"status": status, **error})
             if (status is not None
-                    and _retry_agent_request(attempt, response_body)):
+                    and _retry_agent_request(
+                        attempt, response_body, cancel_event)):
                 continue
             _log_chat_traffic("error", error)
             raise
@@ -790,6 +822,30 @@ def _request_agent_completion(messages, tools, settings):
     return {"role": "assistant", "content": _extract_completion(data)}
 
 
+def _request_agent_completion_cancellable(messages, tools, settings, cancel_event):
+    result_queue = queue.Queue(maxsize=1)
+
+    def request():
+        try:
+            result_queue.put((True, _request_agent_completion(
+                messages, tools, settings, cancel_event)))
+        except Exception as exc:
+            result_queue.put((False, exc))
+
+    threading.Thread(target=request, daemon=True).start()
+    while True:
+        if cancel_event.is_set():
+            raise InterruptedError("Solicitud cancelada.")
+        try:
+            succeeded, result = result_queue.get_nowait()
+        except queue.Empty:
+            cancel_event.wait(0.05)
+            continue
+        if succeeded:
+            return result
+        raise result
+
+
 def _is_retryable_agent_error(error):
     if isinstance(error, str):
         text = error
@@ -802,10 +858,14 @@ def _is_retryable_agent_error(error):
     return "invalid_tool_call_format" in text or "max_tokens" in text
 
 
-def _retry_agent_request(attempt, error):
+def _retry_agent_request(attempt, error, cancel_event=None):
     if attempt >= _AGENT_RETRY_LIMIT or not _is_retryable_agent_error(error):
         return False
-    time.sleep(_AGENT_RETRY_DELAY)
+    if cancel_event is not None:
+        if cancel_event.wait(_AGENT_RETRY_DELAY):
+            return False
+    else:
+        time.sleep(_AGENT_RETRY_DELAY)
     return True
 
 
@@ -842,6 +902,8 @@ class AgentChatPanel(ttk.Frame):
         self._project_state_binding_id = self.app.root.bind(
             "<<TurboPyProjectAnalysisRebuilt>>", self._update_project_state,
             add="+")
+        self._project_changed_binding_id = self.app.root.bind(
+            "<<TurboPyProjectChanged>>", self._on_project_changed, add="+")
 
         self.header = ttk.Label(self, text="Chat agéntico")
         self.header.pack(anchor="w", pady=(0, 4))
@@ -879,6 +941,10 @@ class AgentChatPanel(ttk.Frame):
         self.send_button = ttk.Button(controls, text="Enviar",
                                       command=self.send_message)
         self.send_button.pack(side="right")
+        self.cancel_button = ttk.Button(
+            controls, text="Cancelar", command=self._cancel_current_request,
+            state="disabled")
+        self.cancel_button.pack(side="right", padx=(0, 6))
         self.clear_button = ttk.Button(controls, text="Limpiar",
                                        command=self.clear_chat)
         self.clear_button.pack(side="right", padx=(0, 6))
@@ -910,6 +976,8 @@ class AgentChatPanel(ttk.Frame):
             state="normal" if available and not self.active else "disabled")
         self.clear_button.configure(
             state="normal" if available and not self.active else "disabled")
+        can_cancel = (session is not None and not session["cancel"].is_set())
+        self.cancel_button.configure(state="normal" if can_cancel else "disabled")
         if changed:
             status = ("Proyecto abierto; chat habilitado."
                       if available else "Proyecto cerrado; chat deshabilitado.")
@@ -944,10 +1012,31 @@ class AgentChatPanel(ttk.Frame):
     def clear_chat(self):
         if self.active:
             return
+        self._clear_chat_content()
+
+    def _cancel_current_request(self):
+        session = self.current_session
+        if session is None or session["cancel"].is_set():
+            return
+        session["discard_events"] = True
+        self._cancel_session(session, "Solicitud cancelada por el usuario.")
+        self.cancel_button.configure(state="disabled")
+        self._append_message(
+            "TurboPy", "Cancelación solicitada por el usuario.", "tool")
+
+    def _clear_chat_content(self):
         self.history = None
         self.output.configure(state="normal")
         self.output.delete("1.0", "end")
         self.output.configure(state="disabled")
+
+    def _on_project_changed(self, _event=None):
+        session = self.current_session
+        if session is not None:
+            session["discard_events"] = True
+            self._cancel_session(session, "El proyecto cambió; solicitud cancelada.")
+        self._clear_chat_content()
+        self._update_project_state()
 
     def _capture_selection(self, project_root):
         editor = self.app.editor.current()
@@ -1048,6 +1137,7 @@ class AgentChatPanel(ttk.Frame):
         self.send_button.configure(state="disabled")
         self.clear_button.configure(state="disabled")
         self.mode_select.configure(state="disabled")
+        self.cancel_button.configure(state="normal")
         self._append_message("TurboPy", f"Trabajando en modo «{mode}»…", "tool")
         threading.Thread(
             target=self._agent_worker,
@@ -1060,6 +1150,14 @@ class AgentChatPanel(ttk.Frame):
         tool_call_limit = _configured_tool_call_limit(settings)
         turn_limit = tool_call_limit + 1
         context_limit = _configured_context_limit(settings)
+        recent_requests = []
+
+        def inject_loop_warning():
+            history.append({"role": "user", "content": _AGENT_LOOP_MESSAGE})
+            self.events.put({
+                "type": "loop_warning", "content": _AGENT_LOOP_MESSAGE,
+            })
+
         try:
             # Tras la última herramienta hace falta un turno para la respuesta final.
             for _turn in range(turn_limit):
@@ -1074,10 +1172,21 @@ class AgentChatPanel(ttk.Frame):
                         "content": "El mensaje actual y los prompts del agente superan el contexto máximo configurado.",
                     })
                     break
-                response = _request_agent_completion(history, tools, settings)
+                response = _request_agent_completion_cancellable(
+                    history, tools, settings, session["cancel"])
+                if session["cancel"].is_set():
+                    break
                 content = response.get("content") or ""
                 final_content = _content_as_text(content).strip()
                 calls = _normalize_tool_calls(response.get("tool_calls") or [])
+                repeated_request = False
+                if calls:
+                    signature = _agent_tool_request_signature(calls)
+                    repeated_request = _agent_request_repeats(
+                        recent_requests, signature)
+                elif not final_content:
+                    repeated_request = _agent_request_repeats(
+                        recent_requests, "empty_response")
                 assistant_message = {"role": "assistant", "content": content}
                 if calls:
                     assistant_message["tool_calls"] = calls
@@ -1091,6 +1200,9 @@ class AgentChatPanel(ttk.Frame):
                 if not calls:
                     if final_content:
                         break
+                    if repeated_request:
+                        inject_loop_warning()
+                        recent_requests.clear()
                     continue
                 limit_reached = False
                 for call in calls:
@@ -1141,13 +1253,19 @@ class AgentChatPanel(ttk.Frame):
                     break
                 if session["cancel"].is_set():
                     break
+                if repeated_request:
+                    inject_loop_warning()
+                    recent_requests.clear()
             else:
                 self.events.put({
                     "type": "error",
                     "content": "Se alcanzó el límite de turnos del agente.",
                 })
         except Exception as exc:
-            self.events.put({"type": "error", "content": f"Error del agente: {exc}"})
+            if not session["cancel"].is_set():
+                self.events.put({
+                    "type": "error", "content": f"Error del agente: {exc}",
+                })
         finally:
             self.events.put({"type": "done", "number": session["number"]})
 
@@ -1183,8 +1301,14 @@ class AgentChatPanel(ttk.Frame):
             except queue.Empty:
                 break
             kind = event.get("type")
+            if (self.current_session is not None
+                    and self.current_session.get("discard_events")
+                    and kind != "done"):
+                continue
             if kind == "model_message":
                 self._append_message("Agente", event["content"])
+            elif kind == "loop_warning":
+                self._append_message("TurboPy", event["content"], "tool")
             elif kind == "model_tool_call":
                 self._append_message(
                     "Agente · herramienta",
@@ -1744,6 +1868,14 @@ class AgentChatPanel(ttk.Frame):
             except tk.TclError:
                 pass
             self._project_state_binding_id = None
+        if self._project_changed_binding_id:
+            try:
+                self.app.root.unbind(
+                    "<<TurboPyProjectChanged>>",
+                    self._project_changed_binding_id)
+            except tk.TclError:
+                pass
+            self._project_changed_binding_id = None
         self.api.remove_editor_bottom_panel(self)
         try:
             super().destroy()
