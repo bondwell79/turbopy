@@ -9,6 +9,7 @@ import stat
 import subprocess
 import tempfile
 import threading
+import time
 import urllib.request
 import uuid
 from datetime import datetime
@@ -37,6 +38,8 @@ _last_auto_sources = {}
 _chat_panel = None
 _CHAT_LOG_LOCK = threading.Lock()
 _AUTO_DELAY_MS = 700
+_AGENT_RETRY_LIMIT = 5
+_AGENT_RETRY_DELAY = 2
 _AGENT_MAX_TURNS = 12
 _AGENT_OUTPUT_LIMIT = 20000
 _WRITE_MODES = ("selección", "global", "fichero")
@@ -486,7 +489,7 @@ def _trim_agent_history(history, tools, max_context_tokens):
 def _agent_response_token_limit(history, tools, settings):
     context_limit = _configured_context_limit(settings)
     prompt_size = _estimate_context_tokens(history, tools)
-    return max(1, min(2400, context_limit - prompt_size))
+    return max(1, min(8192, context_limit - prompt_size))
 
 
 def _py_compile_command(python_executable, source_path):
@@ -723,37 +726,51 @@ def _request_agent_completion(messages, tools, settings):
     }
     if settings["api_key"]:
         headers["Authorization"] = f"Bearer {settings['api_key']}"
-    request = urllib.request.Request(
-        settings["endpoint"], data=body, headers=headers, method="POST")
-    _log_chat_traffic("salida", {
-        "endpoint": _loggable_endpoint(settings["endpoint"]),
-        "body": payload,
-    })
-    try:
-        with urllib.request.urlopen(
-                request, timeout=_configured_timeout(settings)) as response:
-            status = getattr(response, "status", None)
-            response_text = response.read().decode("utf-8", errors="replace")
-        try:
-            response_body = json.loads(response_text)
-        except ValueError:
-            response_body = response_text
-        _log_chat_traffic("entrada", {
-            "status": status,
-            "body": response_body,
+    for attempt in range(_AGENT_RETRY_LIMIT + 1):
+        request = urllib.request.Request(
+            settings["endpoint"], data=body, headers=headers, method="POST")
+        _log_chat_traffic("salida", {
+            "endpoint": _loggable_endpoint(settings["endpoint"]),
+            "body": payload,
         })
-        data = json.loads(response_text)
-    except Exception as exc:
-        error = {"error": f"{type(exc).__name__}: {exc}"}
-        status = getattr(exc, "code", None)
-        if status is not None:
+        try:
+            with urllib.request.urlopen(
+                    request, timeout=_configured_timeout(settings)) as response:
+                status = getattr(response, "status", None)
+                response_text = response.read().decode("utf-8", errors="replace")
             try:
-                error["body"] = exc.read().decode("utf-8", errors="replace")
-            except (AttributeError, OSError):
-                pass
-            _log_chat_traffic("entrada", {"status": status, **error})
-        _log_chat_traffic("error", error)
-        raise
+                response_body = json.loads(response_text)
+            except ValueError:
+                response_body = response_text
+            _log_chat_traffic("entrada", {
+                "status": status,
+                "body": response_body,
+            })
+            data = json.loads(response_text)
+            if (isinstance(data, dict)
+                    and _retry_agent_request(attempt, data.get("error"))):
+                continue
+            break
+        except Exception as exc:
+            error = {"error": f"{type(exc).__name__}: {exc}"}
+            status = getattr(exc, "code", None)
+            response_body = None
+            if status is not None:
+                try:
+                    response_text = exc.read().decode("utf-8", errors="replace")
+                    try:
+                        response_body = json.loads(response_text)
+                    except ValueError:
+                        response_body = response_text
+                    error["body"] = response_body
+                except (AttributeError, OSError):
+                    pass
+                _log_chat_traffic("entrada", {"status": status, **error})
+            if (status is not None
+                    and _retry_agent_request(attempt, response_body)):
+                continue
+            _log_chat_traffic("error", error)
+            raise
     choices = data.get("choices")
     if isinstance(choices, list) and choices:
         message = choices[0].get("message") if isinstance(choices[0], dict) else None
@@ -772,6 +789,25 @@ def _request_agent_completion(messages, tools, settings):
                 }]
             return result
     return {"role": "assistant", "content": _extract_completion(data)}
+
+
+def _is_retryable_agent_error(error):
+    if isinstance(error, str):
+        text = error
+    else:
+        try:
+            text = json.dumps(error, ensure_ascii=False)
+        except (TypeError, ValueError):
+            text = str(error)
+    text = text.lower()
+    return "invalid_tool_call_format" in text or "max_tokens" in text
+
+
+def _retry_agent_request(attempt, error):
+    if attempt >= _AGENT_RETRY_LIMIT or not _is_retryable_agent_error(error):
+        return False
+    time.sleep(_AGENT_RETRY_DELAY)
+    return True
 
 
 _AGENT_SYSTEM_PROMPT = (
@@ -1589,8 +1625,7 @@ class AgentChatPanel(ttk.Frame):
             if self.app.editor.save(editor) is None:
                 raise OSError("No se pudo guardar el fichero editado.")
         else:
-            if not os.path.isdir(os.path.dirname(path)):
-                raise ValueError("La carpeta de destino no existe.")
+            os.makedirs(os.path.dirname(path), exist_ok=True)
             with open(path, "w", encoding="utf-8", newline="") as destination:
                 destination.write(updated)
             self.app.refresh_analysis()

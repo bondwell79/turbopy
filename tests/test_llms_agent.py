@@ -249,6 +249,13 @@ class AgentToolTests(unittest.TestCase):
             with open(os.path.join(project, "new_module.py"), encoding="utf-8") as source:
                 self.assertEqual(source.read(), "value = 1")
             self.assertIn("Fichero guardado", result)
+            panel._execute_file_tool("write_file", {
+                "path": "generated/scripts/setup.py", "offset": 0,
+                "replace_lines": 0, "content": "value = 2",
+            }, session)
+            nested_path = os.path.join(project, "generated", "scripts", "setup.py")
+            with open(nested_path, encoding="utf-8") as source:
+                self.assertEqual(source.read(), "value = 2")
             existing = os.path.join(project, "existing.py")
             with open(existing, "w", encoding="utf-8") as source:
                 source.write("first = 1\nsecond = 2\nthird = 3\n")
@@ -572,11 +579,13 @@ class AgentToolTests(unittest.TestCase):
             log_path = os.path.join(directory, "chat_turbopy_20261223.log")
             with patch.object(llms, "_chat_log_path", return_value=log_path):
                 with patch.object(llms.urllib.request, "urlopen",
-                                  side_effect=TimeoutError("request timed out")):
+                                  side_effect=TimeoutError("request timed out")) \
+                        as urlopen:
                     with self.assertRaises(TimeoutError):
                         llms._request_agent_completion(
                             [{"role": "user", "content": "hola"}], [],
                             {**llms._DEFAULTS, "timeout": 1})
+                    self.assertEqual(urlopen.call_count, 1)
 
             with open(log_path, encoding="utf-8") as log_file:
                 records = [json.loads(line) for line in log_file]
@@ -629,6 +638,137 @@ class AgentToolTests(unittest.TestCase):
         self.assertEqual(response["content"], "Voy a leer el fichero.")
         self.assertEqual(response["tool_calls"][0]["function"]["name"],
                          "read_file")
+
+    def test_agent_request_retries_upstream_tool_format_and_token_errors(self):
+        class FakeHTTPError(Exception):
+            code = 400
+
+            def __init__(self, body):
+                super().__init__("upstream rejected request")
+                self.body = body
+
+            def read(self):
+                return json.dumps(self.body).encode("utf-8")
+
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps({
+                    "choices": [{"message": {"content": "reintento correcto"}}],
+                }).encode("utf-8")
+
+        settings = {**llms._DEFAULTS, "endpoint": "http://localhost/test"}
+        for error in ("invalid_tool_call_format", "max_tokens"):
+            with self.subTest(error=error):
+                with patch.object(llms.time, "sleep") as sleep:
+                    with patch.object(
+                            llms.urllib.request, "urlopen",
+                            side_effect=[
+                                FakeHTTPError({"error": {"code": error}}),
+                                FakeResponse(),
+                            ]) as urlopen:
+                        result = llms._request_agent_completion(
+                            [{"role": "user", "content": "escribe código"}],
+                            [], settings)
+
+                self.assertEqual(result["content"], "reintento correcto")
+                self.assertEqual(urlopen.call_count, 2)
+                sleep.assert_called_once_with(2)
+
+    def test_agent_request_allows_up_to_8192_response_tokens(self):
+        payload = {"choices": [{"message": {"content": "ok"}}]}
+
+        class FakeResponse:
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(payload).encode("utf-8")
+
+        with patch.object(llms.urllib.request, "urlopen",
+                          return_value=FakeResponse()) as urlopen:
+            llms._request_agent_completion(
+                [{"role": "user", "content": "hola"}], [], llms._DEFAULTS)
+
+        sent_body = json.loads(urlopen.call_args.args[0].data.decode("utf-8"))
+        self.assertEqual(sent_body["max_tokens"], 8192)
+
+    def test_agent_request_retries_error_payloads_from_successful_http_response(self):
+        class FakeResponse:
+            status = 200
+
+            def __init__(self, payload):
+                self.payload = payload
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return json.dumps(self.payload).encode("utf-8")
+
+        settings = {**llms._DEFAULTS, "endpoint": "http://localhost/test"}
+        with patch.object(llms.time, "sleep") as sleep:
+            with patch.object(
+                    llms.urllib.request, "urlopen",
+                    side_effect=[
+                        FakeResponse({"error": {
+                            "code": "invalid_tool_call_format"}}),
+                        FakeResponse({"choices": [{
+                            "message": {"content": "ok"}}]}),
+                    ]) as urlopen:
+                response = llms._request_agent_completion(
+                    [{"role": "user", "content": "escribe código"}], [],
+                    settings)
+
+        self.assertEqual(response["content"], "ok")
+        self.assertEqual(urlopen.call_count, 2)
+        sleep.assert_called_once_with(2)
+
+    def test_agent_request_allows_five_retries_with_two_second_pauses(self):
+        class FakeHTTPError(Exception):
+            code = 400
+
+            def read(self):
+                return b'{"error":{"code":"max_tokens"}}'
+
+        class FakeResponse:
+            status = 200
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def read(self):
+                return b'{"choices":[{"message":{"content":"ok"}}]}'
+
+        settings = {**llms._DEFAULTS, "endpoint": "http://localhost/test"}
+        with patch.object(llms.time, "sleep") as sleep:
+            with patch.object(
+                    llms.urllib.request, "urlopen",
+                    side_effect=[FakeHTTPError() for _ in range(5)]
+                    + [FakeResponse()]) as urlopen:
+                result = llms._request_agent_completion(
+                    [{"role": "user", "content": "escribe código"}], [],
+                    settings)
+
+        self.assertEqual(result["content"], "ok")
+        self.assertEqual(urlopen.call_count, 6)
+        self.assertEqual([call.args for call in sleep.call_args_list], [(2,)] * 5)
 
     def test_configured_timeout_applies_to_every_model_request(self):
         payload = {"choices": [{"message": {"content": "ok"}}]}
