@@ -20,7 +20,7 @@ jobs:
         id: setup_py
         uses: actions/setup-python@v5
         with:
-          python-version: '3.x'
+          python-version: '3.12'
           architecture: 'x64'
 
       - name: Preparar runtime de Python en la carpeta "python\"
