@@ -359,13 +359,14 @@ class AgentToolTests(unittest.TestCase):
                 "selection": None,
             }
 
+            indented = "def outer():\n    if True:\n        return 1\n"
             result = panel._execute_file_tool("write_file", {
                 "path": "new_module.py", "offset": 0, "replace_lines": 0,
-                "content": "value = 1",
+                "content": indented,
             }, session)
 
             with open(os.path.join(project, "new_module.py"), encoding="utf-8") as source:
-                self.assertEqual(source.read(), "value = 1")
+                self.assertEqual(source.read(), indented)
             self.assertIn("Fichero guardado", result)
             panel._execute_file_tool("write_file", {
                 "path": "generated/scripts/setup.py", "offset": 0,
@@ -407,6 +408,8 @@ class AgentToolTests(unittest.TestCase):
         self.assertTrue(any("selección capturada" in item for item in descriptions))
         self.assertTrue(any("No crea ficheros" in item for item in descriptions))
         self.assertTrue(any("crear ficheros" in item for item in descriptions))
+        self.assertTrue(all("conserva todos los espacios iniciales" in item
+                            for item in descriptions))
         required = {
             mode: next(tool["function"]["parameters"]["required"]
                        for tool in llms._agent_tools(mode)
