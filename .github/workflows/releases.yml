@@ -66,6 +66,11 @@ jobs:
             if errorlevel 1 exit /b 1
           )
 
+          if exist "README.md" copy /Y "README.md" "%DIST_DIR%\turbopy\README.md" >nul
+          if exist "LICENSE" copy /Y "LICENSE" "%DIST_DIR%\turbopy\LICENSE" >nul
+          if exist "settings.json" copy /Y "LICENSE" "%DIST_DIR%\turbopy\settings.json" >nul
+          if exist "LICENSE.txt" copy /Y "LICENSE.txt" "%DIST_DIR%\turbopy\LICENSE.txt" >nul
+
       - name: Empaquetar en ZIP para la Release
         shell: pwsh
         run: |
@@ -84,4 +89,9 @@ jobs:
           tag_name: ${{ steps.version.outputs.tag }}
           name: "Release ${{ steps.version.outputs.tag }}"
           generate_release_notes: true
-          files: dist/turbopy-windows.zip
+          fail_on_unmatched_files: false
+          files: |
+            dist/turbopy-windows.zip
+            README.md
+            LICENSE
+            LICENSE.txt
