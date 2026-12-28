@@ -1,0 +1,87 @@
+name: Build & Release TurboPy (Windows)
+
+on:
+  push:
+    branches:
+      - main
+
+permissions:
+  contents: write
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+
+    steps:
+      - name: Descargar código
+        uses: actions/checkout@v4
+
+      - name: Configurar la última versión estable de Python
+        id: setup_py
+        uses: actions/setup-python@v5
+        with:
+          python-version: '3.x'
+          architecture: 'x64'
+
+      - name: Preparar runtime de Python en la carpeta "python\"
+        shell: pwsh
+        run: |
+          $pyDir = Split-Path (Get-Command python).Source
+          Write-Host "Copiando runtime desde: $pyDir"
+          New-Item -ItemType Directory -Force -Path "python" | Out-Null
+          Copy-Item -Path "$pyDir\*" -Destination "python\" -Recurse -Force
+
+          if (-not (Test-Path "python\python.exe") -or -not (Test-Path "python\pythonw.exe")) {
+            Write-Error "Falta python.exe o pythonw.exe tras copiar el runtime."
+            exit 1
+          }
+
+      - name: Instalar dependencias y PyInstaller
+        shell: cmd
+        run: |
+          python -m pip install --upgrade pip
+          pip install pyinstaller
+          if exist requirements.txt pip install -r requirements.txt
+
+      - name: Compilar con turbopy.spec
+        shell: cmd
+        run: |
+          set "DIST_DIR=dist\build-ci"
+          python -m PyInstaller --noconfirm --clean --workpath "%TEMP%\turbopy-build-ci" --distpath "%DIST_DIR%" "turbopy.spec"
+          if errorlevel 1 exit /b 1
+
+          set "APP_DIR=%DIST_DIR%\turbopy"
+          if not exist "%APP_DIR%\turbopy.exe" exit /b 1
+
+          if exist "%APP_DIR%\_internal\" set "APP_DIR=%APP_DIR%\_internal"
+
+          xcopy "python" "%APP_DIR%\python\" /E /I /Y /Q >nul
+          if errorlevel 1 exit /b 1
+
+          if exist "librerias\" (
+            xcopy "librerias" "%APP_DIR%\librerias\" /E /I /Y /Q >nul
+            if errorlevel 1 exit /b 1
+          ) else (
+            mkdir "%APP_DIR%\librerias"
+            if errorlevel 1 exit /b 1
+          )
+
+      - name: Empaquetar en ZIP para la Release
+        shell: pwsh
+        run: |
+          Compress-Archive -Path "dist\build-ci\turbopy\*" -DestinationPath "dist\turbopy-windows.zip" -Force
+
+      - name: Generar etiqueta de versión automática
+        id: version
+        shell: bash
+        run: |
+          TAG="v$(date +'%Y.%m.%d')-${GITHUB_SHA::7}"
+          echo "tag=$TAG" >> $GITHUB_OUTPUT
+
+      - name: Crear Release en GitHub
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.version.outputs.tag }}
+          name: "Release ${{ steps.version.outputs.tag }}"
+          generate_release_notes: true
+          files: dist/turbopy-windows.zip
