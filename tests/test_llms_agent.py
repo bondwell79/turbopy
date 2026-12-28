@@ -42,6 +42,46 @@ class AgentToolTests(unittest.TestCase):
         self.assertEqual(messages, ["Tarea completada."])
         self.assertEqual(events[-1], {"type": "done", "number": 1})
 
+    def test_agent_has_one_final_turn_after_configured_tool_call_limit(self):
+        tool_limit = 13
+        panel = llms.AgentChatPanel.__new__(llms.AgentChatPanel)
+        panel.events = queue.Queue()
+        panel._dispatch_tool = Mock(return_value="OK")
+        session = {"cancel": threading.Event(), "number": 1}
+        history = [
+            {"role": "system", "content": "system"},
+            {"role": "user", "content": "continúa hasta terminar"},
+        ]
+        tool_response = {
+            "content": "",
+            "tool_calls": [{
+                "id": "call_tool",
+                "type": "function",
+                "function": {"name": "test_tool", "arguments": "{}"},
+            }],
+        }
+        responses = [dict(tool_response) for _ in range(tool_limit)]
+        responses.append({"content": "Tarea completada."})
+        settings = {
+            **llms._DEFAULTS,
+            "max_tool_calls": tool_limit,
+            "max_context_tokens": 8192,
+        }
+
+        with patch.object(llms, "_log_chat_traffic"):
+            with patch.object(llms, "_request_agent_completion",
+                              side_effect=responses) as request:
+                panel._agent_worker(session, history, [], settings)
+
+        events = []
+        while not panel.events.empty():
+            events.append(panel.events.get_nowait())
+        self.assertEqual(request.call_count, tool_limit + 1)
+        self.assertEqual(panel._dispatch_tool.call_count, tool_limit)
+        self.assertFalse(any(event["type"] == "error" for event in events))
+        self.assertIn(
+            {"type": "model_message", "content": "Tarea completada."}, events)
+
     def test_project_paths_are_confined_to_root(self):
         with tempfile.TemporaryDirectory() as parent:
             project = os.path.join(parent, "project")

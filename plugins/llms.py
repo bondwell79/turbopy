@@ -40,7 +40,6 @@ _CHAT_LOG_LOCK = threading.Lock()
 _AUTO_DELAY_MS = 700
 _AGENT_RETRY_LIMIT = 5
 _AGENT_RETRY_DELAY = 2
-_AGENT_MAX_TURNS = 12
 _AGENT_OUTPUT_LIMIT = 20000
 _WRITE_MODES = ("selección", "global", "fichero")
 
@@ -1059,9 +1058,11 @@ class AgentChatPanel(ttk.Frame):
     def _agent_worker(self, session, history, tools, settings):
         tool_call_count = 0
         tool_call_limit = _configured_tool_call_limit(settings)
+        turn_limit = tool_call_limit + 1
         context_limit = _configured_context_limit(settings)
         try:
-            for _turn in range(_AGENT_MAX_TURNS):
+            # Tras la última herramienta hace falta un turno para la respuesta final.
+            for _turn in range(turn_limit):
                 if session["cancel"].is_set():
                     break
                 purged = _trim_agent_history(history, tools, context_limit)
