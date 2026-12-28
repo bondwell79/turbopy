@@ -71,11 +71,11 @@ class AgentToolTests(unittest.TestCase):
                 self.assertEqual(loaded["max_context_tokens"], 8192)
 
                 with open(settings_path, "w", encoding="utf-8") as settings_file:
-                    json.dump({"timeout": 900, "max_tool_calls": 900,
+                    json.dump({"timeout": 900, "max_tool_calls": 2000,
                                "max_context_tokens": 500000}, settings_file)
                 loaded = llms._load_settings()
                 self.assertEqual(loaded["timeout"], 600)
-                self.assertEqual(loaded["max_tool_calls"], 256)
+                self.assertEqual(loaded["max_tool_calls"], 1024)
                 self.assertEqual(loaded["max_context_tokens"], 262144)
 
                 with open(settings_path, "w", encoding="utf-8") as settings_file:
@@ -108,6 +108,7 @@ class AgentToolTests(unittest.TestCase):
     def test_tool_call_limit_uses_configured_value_and_default(self):
         self.assertEqual(llms._configured_tool_call_limit({}), 64)
         self.assertEqual(llms._configured_tool_call_limit({"max_tool_calls": 128}), 128)
+        self.assertEqual(llms._configured_tool_call_limit({"max_tool_calls": 2048}), 1024)
         self.assertEqual(llms._configured_tool_call_limit({"max_tool_calls": 0}), 1)
 
     def test_context_limit_uses_configured_value_and_default(self):

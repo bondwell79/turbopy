@@ -42,7 +42,7 @@ from core.python_runtime import PythonRuntime
 from core.step_debugger import ProjectSimulator
 
 APP_NAME = "turbopy"
-APP_VERSION = "1.0.10"
+APP_VERSION = "1.0.12"
 AUTHOR = "Rubén Pastor"
 APP_DIR = os.path.dirname(os.path.abspath(__file__))
 PROGRAM_DIR = (os.path.dirname(os.path.abspath(sys.executable))

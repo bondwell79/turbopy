@@ -113,7 +113,7 @@ def _load_settings():
                     settings[key] = max(1, min(600, stored[key]))
                 elif (key == "max_tool_calls" and isinstance(stored.get(key), int)
                       and not isinstance(stored.get(key), bool)):
-                    settings[key] = max(1, min(256, stored[key]))
+                    settings[key] = max(1, min(1024, stored[key]))
                 elif (key == "max_context_tokens"
                       and isinstance(stored.get(key), int)
                       and not isinstance(stored.get(key), bool)):
@@ -146,7 +146,7 @@ def _configured_tool_call_limit(settings=None):
     value = source.get("max_tool_calls", _DEFAULTS["max_tool_calls"])
     if not isinstance(value, int) or isinstance(value, bool):
         return _DEFAULTS["max_tool_calls"]
-    return max(1, min(256, value))
+    return max(1, min(1024, value))
 
 
 def _configured_context_limit(settings=None):
@@ -533,7 +533,7 @@ def _configure_endpoint():
         row=4, column=1, sticky="w", padx=(0, 12), pady=6)
     ttk.Label(dialog, text="Límite de llamadas a herramientas por petición:").grid(
         row=5, column=0, sticky="w", padx=(12, 8), pady=6)
-    ttk.Spinbox(dialog, from_=1, to=256, textvariable=tool_call_limit,
+    ttk.Spinbox(dialog, from_=1, to=1024, textvariable=tool_call_limit,
                 width=8).grid(row=5, column=1, sticky="w", padx=(0, 12), pady=6)
     ttk.Label(dialog, text="Contexto máximo estimado (tokens):").grid(
         row=6, column=0, sticky="w", padx=(12, 8), pady=6)
@@ -575,8 +575,8 @@ def _configure_endpoint():
         if not 1 <= timeout_value <= 600:
             _api.status("El timeout debe estar entre 1 y 600 segundos")
             return
-        if not 1 <= tool_call_limit_value <= 256:
-            _api.status("El límite de herramientas debe estar entre 1 y 256")
+        if not 1 <= tool_call_limit_value <= 1024:
+            _api.status("El límite de herramientas debe estar entre 1 y 1024")
             return
         if not 1024 <= max_context_value <= 262144:
             _api.status("El contexto máximo debe estar entre 1024 y 262144 tokens")
